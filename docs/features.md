@@ -6,6 +6,7 @@ All state persists automatically to SQLite as you work: projects, sessions, spli
 
 - **Projects:** Listed on the left, each bound to a working directory: on this computer, or on another one you reach with SSH (see [Projects on other computers](remote.md)). Hover a project to copy its path.
 - **Sessions:** Vertical per-project list; double-click to rename. Each session holds terminals arranged in horizontal or vertical splits.
+  - **Close all**, beside the **Sessions** heading, closes every session of the project after asking, and lists the programs still running in them. The project stays, with its tasks and notes.
 - **Quick search (`Ctrl+Shift+P`):** Filters projects matching every word you type against project name or folder (case-insensitive).
   - `Enter` opens the top match and restores the full list.
   - `Esc` clears the search and returns focus to the terminal; **✕** clears the search only.

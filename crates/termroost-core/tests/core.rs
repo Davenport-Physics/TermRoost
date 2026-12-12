@@ -1511,6 +1511,84 @@ fn leaving_a_folder_starts_none_of_its_sessions() {
     std::fs::remove_dir_all(&worktree).unwrap();
 }
 
+/// Closing all sessions of a project closes them together: one not started
+/// yet isn't shown on the way, which would start its terminals.
+#[test]
+fn deleting_all_tabs_keeps_the_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("app");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    // Each shell leaves a mark where it starts.
+    let shell = if cfg!(windows) {
+        "cmd /c \"type nul > started-%RANDOM%%RANDOM%.mark & more\""
+    } else {
+        "sh -c \"touch started-$$.mark; exec cat\""
+    };
+    let marks = || std::fs::read_dir(&project_dir).unwrap().count();
+    let wait_for_marks = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while marks() < n {
+            assert!(Instant::now() < deadline, "{n} shells start");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let (project, other, task, note) = {
+        let mut core = open(dir.path());
+        core.dispatch(Command::SetDefaultShell(Some(shell.into()))).unwrap();
+        let mut new = |name: &str, working_dir: &std::path::Path| {
+            let cmd =
+                Command::CreateProject { name: name.into(), working_dir: working_dir.into(), shell: None, host: None };
+            let Outcome::Project(p) = core.dispatch(cmd).unwrap() else { panic!() };
+            p
+        };
+        let (other, project) = (new("other", dir.path()), new("p", &project_dir));
+        let first = core.state().active_tab().unwrap().id;
+        for _ in 0..2 {
+            core.dispatch(Command::CreateTab { project, title: None, working_dir: None }).unwrap();
+        }
+        let linked = Command::CreateTask { project, title: "t".into(), tab: Some(first) };
+        let Outcome::Task(task) = core.dispatch(linked).unwrap() else { panic!() };
+        let Outcome::Note(note) = core.dispatch(Command::CreateNote { project, title: None }).unwrap() else {
+            panic!()
+        };
+        core.dispatch(Command::SelectTab(first)).unwrap();
+        // Before they are closed, so none leaves its mark later.
+        wait_for_marks(3);
+        (project, other, task, note)
+    };
+    for entry in std::fs::read_dir(&project_dir).unwrap() {
+        std::fs::remove_file(entry.unwrap().path()).unwrap();
+    }
+
+    // After a restart only the shown session runs.
+    let mut core = open(dir.path());
+    wait_for_marks(1);
+    let panes: Vec<PaneId> = core.state().tabs_of(project).flat_map(|t| t.layout.panes()).collect();
+    assert_eq!(panes.len(), 3);
+    core.dispatch(Command::DeleteAllTabs(project)).unwrap();
+    assert!(panes.iter().all(|p| core.terminal(*p).is_none() && core.state().pane(*p).is_none()));
+    // Long enough for a shell started on the way to have left its mark.
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(marks(), 1, "only the shown session's shell started");
+
+    let check = |core: &Core| {
+        let s = core.state();
+        assert_eq!(s.tabs_of(project).count(), 0);
+        assert_eq!(s.tabs_of(other).count(), 1, "another project's stay");
+        assert_eq!(s.selected_project, Some(project));
+        assert_eq!(s.project(project).unwrap().active_tab, None);
+        assert_eq!(s.task(task).unwrap().tab, None, "task unlinked, not deleted");
+        assert!(s.note(note).is_some());
+    };
+    check(&core);
+    core.dispatch(Command::DeleteAllTabs(project)).unwrap();
+    drop(core);
+    let mut core = open(dir.path());
+    check(&core);
+    core.dispatch(Command::CreateTab { project, title: None, working_dir: None }).unwrap();
+    assert!(core.state().active_tab().is_some(), "a new one shows");
+}
+
 #[test]
 fn programs_run_without_a_shell_and_end_their_terminal() {
     use termroost_core::session::shell::ShellCommand;

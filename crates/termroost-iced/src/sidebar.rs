@@ -561,8 +561,12 @@ impl App {
             .spacing(LIST_SPACING)
             .on_move_if(self.rename.is_none(), move |from, to| Message::MoveTab(ids[from], to));
         let items = column![list].spacing(LIST_SPACING).padding([0.0, COLUMN_PADDING]);
-        let heading =
-            container(ui::heading("Sessions")).padding(Padding { left: HEADER_PADDING.left, ..Padding::ZERO });
+        let mut heading = row![container(ui::heading("Sessions")).width(Length::Fill)].align_y(Alignment::Center);
+        if s.tabs_of(project.id).next().is_some() {
+            let close_all = ui::small("Close all", theme::button_ghost).on_press(Message::AskCloseSessions(project.id));
+            heading = heading.push(tip(close_all, "Close all sessions", tooltip::Position::Bottom));
+        }
+        let heading = heading.padding(Padding { left: HEADER_PADDING.left, right: COLUMN_PADDING, ..Padding::ZERO });
         container(column![header, heading, ui::scroll(items).height(Length::Fill)].spacing(6))
             .width(210)
             .height(Length::Fill)

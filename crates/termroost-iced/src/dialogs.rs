@@ -329,6 +329,7 @@ impl App {
                 ));
                 DialogParts::new(format!("Delete session “{name}”?"), body).confirm("Delete session", true)
             }
+            Dialog::CloseSessions { project, running } => self.view_close_sessions(*project, running),
             Dialog::ConfirmQuit { running, unsaved, dont_ask } => {
                 let mut col = column![].spacing(14);
                 let removing = self.removing_worktrees();

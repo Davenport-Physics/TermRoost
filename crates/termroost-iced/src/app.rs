@@ -327,6 +327,11 @@ pub enum Dialog {
     /// Deleting a group's listed projects.
     ConfirmDeleteGroup(GroupId),
     ConfirmDeleteTab(TabId),
+    /// Closing every session of a project, some running programs.
+    CloseSessions {
+        project: ProjectId,
+        running: Vec<RunningTerminal>,
+    },
     /// Archiving a listed project, or a group's, stops programs running in
     /// its terminals, or closes files with unsaved changes.
     ConfirmArchive {
@@ -661,6 +666,8 @@ pub enum Message {
     /// Ask before deleting a group's listed projects.
     AskDeleteGroup(GroupId),
     AskDeleteTab(TabId),
+    /// Ask before closing every session of a project.
+    AskCloseSessions(ProjectId),
     DialogName(String),
     DialogDir(String),
     DialogShell(String),
@@ -1515,6 +1522,7 @@ impl App {
         let removing = |repo: &git::Repo| self.removal(&repo.worktree).is_some_and(|r| r.failed.is_none());
         let orphaned = match &self.dialog {
             Some(Dialog::ConfirmDeleteTab(tab)) => gone(*tab),
+            Some(Dialog::CloseSessions { project, .. }) => s.tabs_of(*project).next().is_none(),
             Some(Dialog::Pane { pane, .. } | Dialog::InstallAgent { pane, .. } | Dialog::DictationModel { pane }) => {
                 s.pane(*pane).is_none()
             }
@@ -1825,6 +1833,7 @@ impl App {
                         Dialog::ConfirmDeleteProject(_)
                             | Dialog::ConfirmDeleteGroup(_)
                             | Dialog::ConfirmDeleteTab(_)
+                            | Dialog::CloseSessions { .. }
                             | Dialog::ConfirmArchive { .. }
                             | Dialog::ConfirmDeleteArchived(_)
                             | Dialog::ConfirmQuit { .. }
@@ -2311,6 +2320,7 @@ impl App {
             Message::AskDeleteProject(p) => self.dialog = Some(Dialog::ConfirmDeleteProject(p)),
             Message::AskDeleteGroup(g) => self.dialog = Some(Dialog::ConfirmDeleteGroup(g)),
             Message::AskDeleteTab(t) => self.dialog = Some(Dialog::ConfirmDeleteTab(t)),
+            Message::AskCloseSessions(p) => return self.ask_close_sessions(p),
             Message::DialogName(v) => {
                 if let Some(Dialog::Project { name, .. }) = &mut self.dialog {
                     *name = v;
@@ -2864,6 +2874,7 @@ impl App {
                 self.drop_session_files(tab);
                 return self.after_select();
             }
+            Dialog::CloseSessions { project, .. } => return self.close_sessions(project),
             Dialog::Pane { pane, resume, keep, .. } => {
                 self.dispatch(Command::SetResumeCommand { pane, command: Some(resume) });
                 self.dispatch(Command::SetKeepRunning { pane, on: keep });

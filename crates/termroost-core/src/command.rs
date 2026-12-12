@@ -117,6 +117,9 @@ pub enum Command {
         working_dir: PathBuf,
     },
     DeleteTab(TabId),
+    /// Deletes every tab of a listed project, as [`Command::DeleteTab`] does
+    /// each. The project stays, with its tasks, notes and commands.
+    DeleteAllTabs(ProjectId),
     MoveTab {
         tab: TabId,
         to_index: usize,

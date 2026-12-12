@@ -142,8 +142,8 @@ impl App {
     }
 
     /// The terminals of `projects` running programs, and their terminal
-    /// editors, which archiving them stops.
-    fn running_in(&self, projects: &[ProjectId]) -> Vec<RunningTerminal> {
+    /// editors, which archiving them or closing their sessions stops.
+    pub(crate) fn running_in(&self, projects: &[ProjectId]) -> Vec<RunningTerminal> {
         let s = self.core.state();
         let ours = |tab: TabId| s.tab(tab).is_some_and(|t| projects.contains(&t.project));
         let terminals = self.running_terminals().into_iter().filter(|r| s.pane(r.pane).is_some_and(|p| ours(p.tab)));
@@ -166,14 +166,20 @@ impl App {
     }
 
     /// Lets go of what was kept for projects that left the list: their
-    /// notes' text, their sessions' layouts, their open files (terminal
-    /// editors end) and what their terminals were doing.
+    /// notes' text, and what was kept for their sessions.
     pub(crate) fn let_go(&mut self, kept: Kept) {
         self.notes.forget(&kept.notes);
-        for t in kept.tabs {
-            self.grids.remove(&t);
-            self.activity.remove(&t);
-            self.drop_session_files(t);
+        self.let_go_of_sessions(&kept.tabs);
+    }
+
+    /// Lets go of what was kept for sessions that are gone: their layouts,
+    /// their open files (terminal editors end) and what their terminals were
+    /// doing.
+    pub(crate) fn let_go_of_sessions(&mut self, tabs: &[TabId]) {
+        for t in tabs {
+            self.grids.remove(t);
+            self.activity.remove(t);
+            self.drop_session_files(*t);
         }
         let s = self.core.state();
         self.busy.retain(|p, _| s.pane(*p).is_some());

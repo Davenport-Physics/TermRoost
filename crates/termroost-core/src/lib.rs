@@ -913,6 +913,27 @@ impl Core {
                 }
                 Ok(Outcome::None)
             }
+            C::DeleteAllTabs(project) => {
+                self.state.project(project).ok_or(Error::NotFound("project"))?;
+                let tabs: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();
+                // All at once: deleting the shown tab by itself shows the
+                // next one, starting its terminals just as it goes too.
+                for tab in &tabs {
+                    self.stop_tab_sessions(*tab);
+                }
+                self.state.panes.retain(|_, p| !tabs.contains(&p.tab));
+                for task in self.state.tasks.iter_mut().filter(|t| t.tab.is_some_and(|t| tabs.contains(&t))) {
+                    task.tab = None; // as for one tab, the database does this itself
+                }
+                self.state.tabs.retain(|t| t.project != project);
+                ops.extend(tabs.iter().map(|t| StoreOp::DeleteTab(*t)));
+
+                let p = self.state.project_mut(project).expect("checked");
+                if p.active_tab.take().is_some() {
+                    ops.push(StoreOp::UpsertProject(p.clone()));
+                }
+                Ok(Outcome::None)
+            }
             C::MoveTab { tab, to_index } => {
                 let project = self.state.tab(tab).ok_or(Error::NotFound("session"))?.project;
                 let mut ids: Vec<TabId> = self.state.tabs_of(project).map(|t| t.id).collect();

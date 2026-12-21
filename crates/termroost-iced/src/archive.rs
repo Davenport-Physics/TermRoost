@@ -27,6 +27,8 @@ pub enum ArchiveMsg {
     Restore(Row),
     /// Delete an archived project, or a group's, after asking.
     AskDelete(Row),
+    /// The archived projects whose folders are gone, as the archive opened.
+    Missing(HashSet<ProjectId>),
 }
 
 /// What the app keeps for listed projects besides the core's state.
@@ -56,7 +58,13 @@ impl App {
             ArchiveMsg::Open => {
                 self.list_menu = None;
                 self.rename = None;
-                self.dialog = Some(Dialog::Archive { missing: self.missing_folders() });
+                self.dialog = Some(Dialog::Archive { missing: HashSet::new() });
+                self.look_for_missing()
+            }
+            ArchiveMsg::Missing(gone) => {
+                if let Some(Dialog::Archive { missing }) = &mut self.dialog {
+                    *missing = gone;
+                }
                 Task::none()
             }
             ArchiveMsg::Restore(item) => {
@@ -68,8 +76,8 @@ impl App {
                     // Their notes, to edit again.
                     self.notes.adopt(&self.core.state().notes);
                 }
-                self.reopen_archive();
-                self.after_select()
+                let looked = self.reopen_archive();
+                Task::batch([looked, self.after_select()])
             }
             ArchiveMsg::AskDelete(item) => {
                 self.dialog = Some(Dialog::ConfirmDeleteArchived(item));
@@ -105,22 +113,31 @@ impl App {
         if self.dispatch(cmd).is_some() {
             self.forget_prefs_of(&projects);
         }
-        self.reopen_archive();
-        self.focus_active()
+        Task::batch([self.reopen_archive(), self.focus_active()])
     }
 
     /// Shows the archive while there is something in it.
-    pub(crate) fn reopen_archive(&mut self) {
+    pub(crate) fn reopen_archive(&mut self) -> Task<Message> {
         let any = !self.core.state().archived.is_empty();
-        self.dialog = any.then(|| Dialog::Archive { missing: self.missing_folders() });
+        self.dialog = any.then(|| Dialog::Archive { missing: HashSet::new() });
+        if any { self.look_for_missing() } else { Task::none() }
     }
 
-    /// The archived projects whose folders are gone, which can't be restored.
-    fn missing_folders(&self) -> HashSet<ProjectId> {
-        let s = self.core.state();
+    /// Looks, on a thread, for the archived projects whose folders are gone,
+    /// which can't be restored.
+    fn look_for_missing(&self) -> Task<Message> {
+        let archived = self.core.state().archived.iter().map(|a| &a.project);
         // A folder on another computer isn't looked for: it shows as gone once restored.
-        let gone = |p: &termroost_core::Project| p.host.is_none() && !p.working_dir.is_dir();
-        s.archived.iter().filter(|a| gone(&a.project)).map(|a| a.project.id).collect()
+        let folders: Vec<(ProjectId, std::path::PathBuf)> =
+            archived.filter(|p| p.host.is_none()).map(|p| (p.id, p.working_dir.clone())).collect();
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let gone = folders.into_iter().filter(|(_, dir)| !dir.is_dir()).map(|(id, _)| id).collect();
+            let _ = tx.send_blocking(gone);
+        });
+        Task::perform(async move { rx.recv().await.unwrap_or_default() }, |gone| {
+            Message::Archive(ArchiveMsg::Missing(gone))
+        })
     }
 
     /// The listed projects of a row of the projects list.

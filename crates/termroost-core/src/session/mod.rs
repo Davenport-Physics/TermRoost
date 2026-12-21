@@ -18,7 +18,7 @@ pub(crate) use snapshot::{just_a_prompt, without_restore_banners};
 #[cfg(windows)]
 pub(crate) use terminal::quote_program;
 pub use terminal::{Activity, GridSize, SelectionKind, TerminalHandle};
-pub(crate) use terminal::{HostPlan, NewHost, RemotePlan, SpawnSpec, resize_like_conpty};
+pub(crate) use terminal::{HostPlan, NewHost, RemotePlan, Resumer, SpawnSpec, Start, StartAs, resize_like_conpty};
 
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
@@ -75,6 +75,11 @@ impl Background {
             // prompt), not worth restoring. What an earlier session saved for
             // this pane stays as it was.
             if !h.typed() {
+                continue;
+            }
+            // Nor is it as long as that isn't shown yet: what was typed
+            // meanwhile would take its place.
+            if h.is_restoring() {
                 continue;
             }
             let dirty = h.0.shared.save_dirty.swap(false, Ordering::AcqRel);

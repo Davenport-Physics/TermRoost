@@ -6,7 +6,7 @@
 //! `usages`), and where else a file names what its cursor is on (see
 //! `occurrences`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use iced::widget::operation;
@@ -14,7 +14,7 @@ use iced::widget::text_editor::Position;
 use iced::widget::{button, column, container, text};
 use iced::{Element, Length, Task};
 use termroost_core::lsp::client::{
-    Answer, Encoding, Event, Hub, Incoming, Location, Refused, Request, RequestId, Status,
+    Answer, Encoding, Event, Hub, Incoming, Location, LookedUp, Refused, Request, RequestId, Status,
 };
 
 use super::code::{Content, PopupAt};
@@ -86,6 +86,8 @@ pub struct Lsp {
     pub(super) usages_asked: u64,
     /// Where else a file names what its cursor is on, being asked.
     pub(super) occurrences: occurrences::Asking,
+    /// The files whose servers are being looked for.
+    looking: HashSet<DocId>,
 }
 
 impl Default for Lsp {
@@ -98,6 +100,7 @@ impl Default for Lsp {
             jumps: Vec::new(),
             jump_at: 0,
             note: None,
+            looking: HashSet::new(),
             problems_open: false,
             usages_asked: 0,
             occurrences: occurrences::Asking::default(),
@@ -123,6 +126,7 @@ impl Lsp {
     /// A file closed: nothing waits for it any more.
     pub(super) fn forget(&mut self, id: DocId) {
         self.columns.remove(&id);
+        self.looking.remove(&id);
         self.asked.retain(|_, asked| asked.doc != id);
         self.occurrences.forget(id);
         if self.note.as_ref().is_some_and(|(doc, _)| *doc == id) {
@@ -130,6 +134,9 @@ impl Lsp {
         }
     }
 }
+
+/// Said when a file's server is asked something before it was found.
+const STILL_LOOKING: &str = "Still looking for this file's language server; try again in a moment.";
 
 /// The word the cursor is in or just after: where it starts, and its text.
 pub(super) fn word_at(content: &Content, at: Position) -> Option<(Position, String)> {
@@ -166,11 +173,35 @@ impl App {
         if self.doc_machine(id).is_remote() {
             return Task::none();
         }
+        let Some((_, doc)) = self.doc(id) else { return Task::none() };
+        let (path, look_up) = (doc.path.clone(), self.lsp.hub.look_up());
+        self.lsp.looking.insert(id);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(look_up(&path));
+        });
+        Task::perform(async move { rx.recv().await.ok() }, move |found| match found {
+            Some(found) => Message::Editor(EditorMsg::ServersFound(id, Box::new(found))),
+            None => Message::Noop,
+        })
+    }
+
+    /// The servers of a file open in the built-in editor were looked up:
+    /// they hear of it, as it is by now.
+    pub(super) fn lsp_found(&mut self, id: DocId, found: &LookedUp) -> Task<Message> {
+        self.lsp.looking.remove(&id);
+        if self.lsp.note.as_ref().is_some_and(|(doc, note)| *doc == id && note == STILL_LOOKING) {
+            self.lsp.note = None;
+        }
+        if self.doc(id).is_some() && !self.lsp.hub.is_current(found) {
+            // One was installed, or ended, since.
+            return self.lsp_open(id);
+        }
         let Some(OpenFile { path, kind: DocKind::Text(doc), .. }) = self.doc_mut(id) else { return Task::none() };
         let path = path.clone();
         doc.synced = Some(doc.version);
         let text = text_of(doc);
-        self.lsp.hub.open(&path, text);
+        self.lsp.hub.open_found(&path, text, found);
         match self.lsp.hub.missing(&path) {
             Some(package) => self.languages_wanted(&[package]),
             None => Task::none(),
@@ -245,6 +276,9 @@ impl App {
         match self.lsp.hub.request(&path, request) {
             Ok(asked) => {
                 self.lsp.asked.insert(asked, Asked { doc: id, what });
+            }
+            Err(Refused::NotServed) if self.lsp.looking.contains(&id) => {
+                self.lsp.note = Some((id, STILL_LOOKING.to_owned()));
             }
             Err(refused) => self.lsp.note = Some((id, format!("{refused}."))),
         }
@@ -747,6 +781,31 @@ mod tests {
         let _ = app.update(Message::Editor(EditorMsg::JumpTo(id, 1)));
         assert!(app.editor_popup.is_none());
         assert_eq!(arrive(&mut app, 2), (a, Position { line: 2, column: 4 }));
+    }
+
+    #[test]
+    fn a_file_whose_server_is_looked_for_says_that() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.rs"), "fn main() {}\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let path = root.join("a.rs");
+        let _ = app.open_file(path.clone());
+        let id = app.shown_doc().unwrap().id;
+        let read = super::super::disk::read(&termroost_core::Machine::Local, &path);
+        let looking = app.update(Message::Editor(EditorMsg::Loaded(id, read)));
+        let ask = || Message::Editor(EditorMsg::Run(id, crate::keymap::Action::GoToDefinition));
+        let _ = app.update(ask());
+        assert_eq!(app.lsp.note, Some((id, STILL_LOOKING.to_owned())));
+
+        // Something is installed before the answer comes: looked for again.
+        app.lsp.hub.installed_changed();
+        crate::run_task(&mut app, looking);
+        assert!(app.lsp.looking.is_empty() && app.lsp.hub.missing(&path).is_some());
+        assert!(app.lsp.note.as_ref().is_none_or(|(_, note)| note != STILL_LOOKING));
+        let _ = app.update(ask());
+        assert_eq!(app.lsp.note, Some((id, "Rust support isn't installed.".to_owned())));
     }
 
     #[test]

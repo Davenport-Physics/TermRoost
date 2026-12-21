@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -57,6 +57,15 @@ pub(super) fn is_check(token: &str) -> bool {
     token.contains("/flycheck/")
 }
 
+/// A server's process.
+enum Process {
+    /// A thread is starting it.
+    Starting,
+    Runs(Child),
+    /// It ended, isn't wanted any more, or never was one (a test's).
+    Over,
+}
+
 pub(super) struct Server {
     pub id: ServerId,
     pub name: &'static str,
@@ -64,7 +73,7 @@ pub(super) struct Server {
     /// To the thread that writes to the server; `None` once it is told to
     /// exit, which ends that thread and closes the server's input.
     out: Option<mpsc::Sender<Value>>,
-    child: Option<Child>,
+    process: Arc<Mutex<Process>>,
     pub state: State,
     next_id: i64,
     pub pending: HashMap<i64, Pending>,
@@ -92,15 +101,17 @@ pub(super) struct Server {
 
 impl Server {
     /// Starts the installed server in `root` with its environment, and the
-    /// threads that pass its messages on to `incoming`.
+    /// threads that pass its messages on to `incoming`. One of them starts
+    /// the program, which waits for the disk; one that doesn't start counts
+    /// as one that ended.
     pub fn spawn(
         id: ServerId,
         name: &'static str,
         root: &Path,
         how: &crate::lsp::Server,
         incoming: async_channel::Sender<Incoming>,
-    ) -> std::io::Result<Server> {
-        let (program, args) = how.cmd.split_first().ok_or_else(|| std::io::Error::other("no command"))?;
+    ) -> Server {
+        let (program, args) = how.cmd.split_first().map_or(("", &[][..]), |(program, args)| (program.as_str(), args));
         let mut cmd = Command::new(program);
         cmd.envs(&how.env);
         cmd.args(args).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -122,10 +133,62 @@ impl Server {
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(crate::session::shell::CREATE_NO_WINDOW);
         }
-        let mut child = cmd.spawn()?;
-        let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
         let (out, to_write) = mpsc::channel::<Value>();
+        let process = Arc::new(Mutex::new(Process::Starting));
+        let kept = process.clone();
+        let dir = root.to_path_buf();
         std::thread::spawn(move || {
+            let starting = crate::start::UnderWay::new(&dir);
+            if matches!(*kept.lock().unwrap(), Process::Over) {
+                return;
+            }
+            let mut child = match cmd.spawn() {
+                Ok(child) => child,
+                Err(e) => {
+                    tracing::warn!(server = name, error = %e, "could not start a language server");
+                    *kept.lock().unwrap() = Process::Over;
+                    let _ = incoming.send_blocking(Incoming { server: id, what: Received::Closed });
+                    return;
+                }
+            };
+            let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+            {
+                let mut process = kept.lock().unwrap();
+                if matches!(*process, Process::Over) {
+                    drop(process);
+                    end(child);
+                    return;
+                }
+                *process = Process::Runs(child);
+            }
+            drop(starting);
+            std::thread::spawn(move || {
+                let Some(stdout) = stdout else { return };
+                let mut stdout = BufReader::new(stdout);
+                loop {
+                    match wire::read(&mut stdout) {
+                        Ok(Some(message)) => {
+                            let message = Incoming { server: id, what: Received::Message(message) };
+                            if incoming.send_blocking(message).is_err() {
+                                return;
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            tracing::warn!(server = name, error = %e, "a language server's messages stopped making sense");
+                            break;
+                        }
+                    }
+                }
+                let _ = incoming.send_blocking(Incoming { server: id, what: Received::Closed });
+            });
+            std::thread::spawn(move || {
+                let Some(stderr) = stderr else { return };
+                // What a server writes for people; never what is in files.
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    tracing::debug!(server = name, "{line}");
+                }
+            });
             let Some(mut stdin) = stdin else { return };
             for message in to_write {
                 if wire::write(&mut stdin, &message).is_err() {
@@ -133,42 +196,22 @@ impl Server {
                 }
             }
         });
-        std::thread::spawn(move || {
-            let Some(stdout) = stdout else { return };
-            let mut stdout = BufReader::new(stdout);
-            loop {
-                match wire::read(&mut stdout) {
-                    Ok(Some(message)) => {
-                        if incoming.send_blocking(Incoming { server: id, what: Received::Message(message) }).is_err() {
-                            return;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        tracing::warn!(server = name, error = %e, "a language server's messages stopped making sense");
-                        break;
-                    }
-                }
-            }
-            let _ = incoming.send_blocking(Incoming { server: id, what: Received::Closed });
-        });
-        std::thread::spawn(move || {
-            let Some(stderr) = stderr else { return };
-            // What a server writes for people; never what is in files.
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                tracing::debug!(server = name, "{line}");
-            }
-        });
-        Ok(Server::new(id, name, root, out, Some(child)))
+        Server::new(id, name, root, out, process)
     }
 
-    fn new(id: ServerId, name: &'static str, root: &Path, out: mpsc::Sender<Value>, child: Option<Child>) -> Server {
+    fn new(
+        id: ServerId,
+        name: &'static str,
+        root: &Path,
+        out: mpsc::Sender<Value>,
+        process: Arc<Mutex<Process>>,
+    ) -> Server {
         Server {
             id,
             name,
             root: root.to_path_buf(),
             out: Some(out),
-            child,
+            process,
             state: State::Starting,
             next_id: 0,
             pending: HashMap::new(),
@@ -192,7 +235,7 @@ impl Server {
     #[cfg(test)]
     pub fn fake(id: ServerId, name: &'static str, root: &Path) -> (Server, mpsc::Receiver<Value>) {
         let (out, sent) = mpsc::channel();
-        (Server::new(id, name, root, out, None), sent)
+        (Server::new(id, name, root, out, Arc::new(Mutex::new(Process::Over))), sent)
     }
 
     fn send(&self, message: Value) {
@@ -249,11 +292,11 @@ impl Server {
     /// rustup's stand-ins start the server proper. Returns them all.
     pub fn end(&mut self) -> Vec<u32> {
         self.out = None;
-        let Some(mut child) = self.child.take() else { return Vec::new() };
-        let ended = crate::detect::end_tree(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-        ended
+        // One still being started ends as soon as it is.
+        match std::mem::replace(&mut *self.process.lock().unwrap(), Process::Over) {
+            Process::Runs(child) => end(child),
+            Process::Starting | Process::Over => Vec::new(),
+        }
     }
 
     /// How long it has had its project loaded and nothing it says it is
@@ -277,4 +320,12 @@ impl Drop for Server {
         // ended.
         self.end();
     }
+}
+
+/// Ends a process and those it started, and returns them all.
+fn end(mut child: Child) -> Vec<u32> {
+    let ended = crate::detect::end_tree(child.id());
+    let _ = child.kill();
+    let _ = child.wait();
+    ended
 }

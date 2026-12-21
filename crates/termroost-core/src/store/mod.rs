@@ -9,7 +9,7 @@ pub mod schema;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -85,7 +85,29 @@ impl StoreWriter {
 pub struct Store {
     writer_handle: StoreWriter,
     writer: Option<JoinHandle<()>>,
-    reader: Connection,
+    reader: StoreReader,
+}
+
+/// Cloneable handle for reading what isn't loaded at startup, from any
+/// thread: it waits for the disk, so not the front end's.
+#[derive(Clone)]
+pub struct StoreReader(Arc<Mutex<Connection>>);
+
+impl StoreReader {
+    /// Loads the saved scrollback of a pane.
+    pub fn load_scrollback(&self, pane: PaneId) -> Option<(Vec<u8>, i64)> {
+        self.0
+            .lock()
+            .unwrap()
+            .query_row("SELECT data, saved_at FROM pane_scrollback WHERE pane_id = ?1", [pane.0], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .unwrap_or_else(|e| {
+                tracing::warn!("loading scrollback of pane {pane}: {e}");
+                None
+            })
+    }
 }
 
 impl Store {
@@ -103,7 +125,14 @@ impl Store {
         let (tx, rx) = mpsc::channel();
         let writer =
             std::thread::Builder::new().name("terminalrooster-db".into()).spawn(move || writer_loop(conn, rx))?;
-        Ok((Store { writer_handle: StoreWriter { tx }, writer: Some(writer), reader }, state))
+        Ok((
+            Store {
+                writer_handle: StoreWriter { tx },
+                writer: Some(writer),
+                reader: StoreReader(Arc::new(Mutex::new(reader))),
+            },
+            state,
+        ))
     }
 
     pub fn writer(&self) -> StoreWriter {
@@ -120,23 +149,14 @@ impl Store {
         self.writer_handle.flush();
     }
 
-    /// Loads the saved scrollback of a pane.
-    pub fn load_scrollback(&self, pane: PaneId) -> Option<(Vec<u8>, i64)> {
-        self.reader
-            .query_row("SELECT data, saved_at FROM pane_scrollback WHERE pane_id = ?1", [pane.0], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })
-            .optional()
-            .unwrap_or_else(|e| {
-                tracing::warn!("loading scrollback of pane {pane}: {e}");
-                None
-            })
+    pub fn reader(&self) -> StoreReader {
+        self.reader.clone()
     }
 
     /// The highest note id saved, counting notes of no project, which aren't
     /// loaded: a new id must not be one of theirs.
     pub fn max_note_id(&self) -> Result<i64> {
-        Ok(self.reader.query_row("SELECT COALESCE(MAX(id), 0) FROM notes", [], |r| r.get(0))?)
+        Ok(self.reader.0.lock().unwrap().query_row("SELECT COALESCE(MAX(id), 0) FROM notes", [], |r| r.get(0))?)
     }
 }
 
@@ -598,7 +618,7 @@ mod tests {
     fn round_trip() {
         let dir = tempfile::tempdir().unwrap();
         let (store, _) = sample(dir.path());
-        assert_eq!(store.load_scrollback(PaneId(100)), Some((b"hello".to_vec(), 7)));
+        assert_eq!(store.reader().load_scrollback(PaneId(100)), Some((b"hello".to_vec(), 7)));
         drop(store);
 
         let (_store, state) = Store::open(&dir.path().join("t.db")).unwrap();
@@ -645,7 +665,7 @@ mod tests {
         let (store, _) = sample(dir.path());
         store.write(vec![StoreOp::DeleteTab(TabId(10))]);
         store.flush();
-        assert_eq!(store.load_scrollback(PaneId(100)), None);
+        assert_eq!(store.reader().load_scrollback(PaneId(100)), None);
         drop(store);
         let (_s, state) = Store::open(&dir.path().join("t.db")).unwrap();
         assert!(state.tabs.is_empty());
@@ -752,7 +772,7 @@ mod tests {
         assert_eq!(a.panes.iter().map(|p| p.id).collect::<Vec<_>>(), [PaneId(100)]);
         assert_eq!(a.tasks.iter().map(|t| t.id).collect::<Vec<_>>(), [TaskId(5)]);
         assert_eq!(a.notes, [note]);
-        assert_eq!(store.load_scrollback(PaneId(100)), Some((b"hello".to_vec(), 7)));
+        assert_eq!(store.reader().load_scrollback(PaneId(100)), Some((b"hello".to_vec(), 7)));
 
         store.write(vec![StoreOp::ArchiveProject(ProjectId(1), None)]);
         store.flush();

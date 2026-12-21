@@ -41,8 +41,10 @@ struct SavedFile {
 }
 
 impl SavedFile {
-    fn of(doc: &OpenFile) -> SavedFile {
+    /// `for_editor`: a terminal editor is being looked for to open it in.
+    fn of(doc: &OpenFile, for_editor: bool) -> SavedFile {
         let how = match doc.kind {
+            _ if for_editor => OpenAs::Terminal,
             DocKind::Terminal { .. } => OpenAs::Terminal,
             DocKind::Picture(_) => OpenAs::Picture,
             DocKind::Media(_) => OpenAs::Media,
@@ -72,13 +74,17 @@ impl SavedFile {
 
 impl Saved {
     /// The files open in each session; commits shown among them are left out.
-    pub fn of<'a>(editors: impl IntoIterator<Item = (&'a TabId, &'a SessionFiles)>) -> Saved {
+    /// `for_editor`: those a terminal editor is being looked for to open.
+    pub fn of<'a>(
+        editors: impl IntoIterator<Item = (&'a TabId, &'a SessionFiles)>,
+        for_editor: impl Fn(DocId) -> bool,
+    ) -> Saved {
         let sessions = editors.into_iter().filter_map(|(tab, files)| {
             let kept: Vec<&OpenFile> = files.open.iter().filter(|d| d.is_file()).collect();
             if kept.is_empty() {
                 return None;
             }
-            let saved = kept.iter().map(|d| SavedFile::of(d)).collect();
+            let saved = kept.iter().map(|d| SavedFile::of(d, for_editor(d.id))).collect();
             let shown = files.shown.and_then(|id| kept.iter().position(|d| d.id == id));
             Some((tab.0, SavedSession { files: saved, shown }))
         });
@@ -146,7 +152,7 @@ mod tests {
             (TabId(2), files(&[], None)),
             (TabId(3), files(&[("/x/c.txt", Text)], None)),
         ]);
-        let json = serde_json::to_string(&Saved::of(editors.iter())).unwrap();
+        let json = serde_json::to_string(&Saved::of(editors.iter(), |_| false)).unwrap();
         assert!(!json.contains("\"2\""), "sessions without open files aren't kept: {json}");
 
         let saved: Saved = serde_json::from_str(&json).unwrap();
@@ -174,7 +180,7 @@ mod tests {
             TabId(1),
             files(&[("/w/logo.svg", Picture), ("/w/icon.svg", Text), ("/w/shot.png", Text)], None),
         )]);
-        let json = serde_json::to_string(&Saved::of(editors.iter())).unwrap();
+        let json = serde_json::to_string(&Saved::of(editors.iter(), |_| false)).unwrap();
         let restored = restore_all(serde_json::from_str(&json).unwrap());
         let kinds: Vec<_> = restored[0].1.open.iter().map(|d| &d.kind).collect();
         assert!(matches!(kinds[0], DocKind::Restored(Picture)));
@@ -186,7 +192,7 @@ mod tests {
     fn player_tabs_come_back_without_starting_playback() {
         let editors =
             BTreeMap::from([(TabId(1), files(&[("/w/demo.MP4", Text), ("/w/song.ogg", OpenAs::Media)], Some(1)))]);
-        let json = serde_json::to_string(&Saved::of(editors.iter())).unwrap();
+        let json = serde_json::to_string(&Saved::of(editors.iter(), |_| false)).unwrap();
         let restored = restore_all(serde_json::from_str(&json).unwrap());
         let session = &restored[0].1;
         assert!(session.open.iter().all(|doc| matches!(doc.kind, DocKind::Restored(OpenAs::Media))));
@@ -222,7 +228,7 @@ mod tests {
         with_files.open.insert(0, commit(9));
         let only_a_commit = SessionFiles { open: vec![commit(10)], shown: Some(DocId(10)) };
         let editors = BTreeMap::from([(TabId(1), with_files), (TabId(2), only_a_commit)]);
-        let restored = restore_all(Saved::of(editors.iter()));
+        let restored = restore_all(Saved::of(editors.iter(), |_| false));
         assert_eq!(restored.len(), 1, "a session with only a commit open has nothing to keep");
         let (_, files) = &restored[0];
         assert_eq!(files.open.len(), 2);

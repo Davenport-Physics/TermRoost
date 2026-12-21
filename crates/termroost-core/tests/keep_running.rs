@@ -205,6 +205,90 @@ fn switching_keep_running_off_ends_the_helper() {
     wait_for_text(&mut core, pane, "still-typing");
 }
 
+/// A disk that holds back the file which says where a helper is: a named
+/// pipe in its place, until what it says is let through.
+#[cfg(unix)]
+struct HeldBack {
+    file: PathBuf,
+    aside: PathBuf,
+}
+
+#[cfg(unix)]
+impl HeldBack {
+    fn new(file: PathBuf) -> HeldBack {
+        let aside = file.with_extension("aside");
+        std::fs::rename(&file, &aside).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+        HeldBack { file, aside }
+    }
+
+    fn let_through(self) {
+        use std::io::Write;
+        // Once the core reads it.
+        let mut pipe = std::fs::OpenOptions::new().write(true).open(&self.file).unwrap();
+        let says = std::fs::read(&self.aside).unwrap();
+        std::fs::rename(&self.aside, &self.file).unwrap();
+        pipe.write_all(&says).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_helper_not_reached_yet_ends_with_its_terminal_but_not_on_quitting() {
+    let dir = tempfile::tempdir().unwrap();
+    let _helpers = Helpers(dir.path().to_path_buf());
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some("sh -c \"echo hi; exec cat\"".into()))).unwrap();
+    let created = Command::CreateProject { name: "p".into(), working_dir: dir.path().into(), shell: None, host: None };
+    let Outcome::Project(project) = core.dispatch(created).unwrap() else { panic!() };
+    let pane = core.state().active_tab().unwrap().layout.first_pane();
+    let file = conn_file(dir.path(), pane);
+    core.dispatch(Command::SetKeepRunning { pane, on: true }).unwrap();
+    wait_until("a helper", Duration::from_secs(20), || file.exists());
+    wait_for_text(&mut core, pane, "hi");
+    let pid = shell_pid(&mut core, pane);
+    drop(core);
+
+    // Quitting before it was reached leaves it running.
+    let held = HeldBack::new(file.clone());
+    drop(open(dir.path()));
+    held.let_through();
+    std::thread::sleep(Duration::from_secs(1));
+    let mut core = open(dir.path());
+    assert_eq!(shell_pid(&mut core, pane), pid, "the same program");
+    drop(core);
+
+    // Nor does moving its session, which waits for nothing to be lost.
+    let held = HeldBack::new(file.clone());
+    let mut core = open(dir.path());
+    let tab = core.state().active_tab().unwrap().id;
+    let elsewhere = tempfile::tempdir().unwrap();
+    let moved = Command::RelocateTab { tab, working_dir: elsewhere.path().into() };
+    assert!(matches!(core.dispatch(moved), Ok(Outcome::Relocated { left_running: 1 })));
+    held.let_through();
+    assert_eq!(shell_pid(&mut core, pane), pid, "the same program");
+    drop(core);
+
+    // Starting the terminal anew ends it, and the new one has its own.
+    let held = HeldBack::new(file.clone());
+    let mut core = open(dir.path());
+    core.dispatch(Command::RestartPane(pane)).unwrap();
+    held.let_through();
+    let anew = shell_pid(&mut core, pane);
+    assert_ne!(anew, pid);
+    let gone = |pid: u32| LeftDir { pids: vec![pid], ..Default::default() }.wait(Duration::from_secs(15));
+    assert!(gone(pid), "the old program outlived its terminal");
+    wait_until("the new helper", Duration::from_secs(20), || file.exists());
+    drop(core);
+
+    // So does closing it.
+    let held = HeldBack::new(file);
+    let mut core = open(dir.path());
+    core.dispatch(Command::DeleteProject(project)).unwrap();
+    held.let_through();
+    assert!(gone(anew), "the program outlived its terminal");
+}
+
 /// The lines on the screen that are a prompt with nothing typed at it.
 #[cfg(windows)]
 fn empty_prompts(core: &Core, pane: PaneId) -> usize {

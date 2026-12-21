@@ -387,6 +387,17 @@ fn a_project_that_cannot_be_loaded_is_told_of() {
     hub.shutdown();
 }
 
+#[test]
+fn what_was_looked_up_before_an_install_is_looked_up_again() {
+    let p = project("fn main() {}\n");
+    let mut hub = Hub::with(nothing_installed);
+    let found = hub.look_up()(&p.file);
+    assert!(hub.is_current(&found));
+    hub.installed_changed();
+    assert!(!hub.is_current(&found), "it may be there now");
+    assert!(hub.is_current(&hub.look_up()(&p.file)));
+}
+
 /// With the rust-analyzer this computer has, if it has one: the folder it
 /// works in can be deleted once it is ended there.
 #[test]

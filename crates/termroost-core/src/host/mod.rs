@@ -23,7 +23,7 @@ mod tests {
     use super::proto::{self, Spec};
     use crate::command::Event;
     use crate::model::PaneId;
-    use crate::session::{GridSize, HostPlan, TerminalHandle};
+    use crate::session::{GridSize, HostPlan, StartAs, TerminalHandle};
 
     const HOST_ENV: &str = "TERMROOST_LIB_TEST_HOST";
 
@@ -74,6 +74,13 @@ mod tests {
         HostPlan { existing: Some((file.to_owned(), info.clone())), steal: false, start: None, asks_key }
     }
 
+    /// Has `terminal` show what `plan` leads to, as Terminal Rooster brings
+    /// a terminal back.
+    fn attach(terminal: &TerminalHandle, plan: HostPlan) {
+        let start_as = StartAs { asks_key: plan.asks_key == Some(true), reattaches: true, ..StartAs::default() };
+        terminal.start(start_as, move |start| assert!(start.attach_host(plan)));
+    }
+
     fn wait(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(20);
         while !done() {
@@ -100,7 +107,7 @@ mod tests {
         let file = proto::conn_file(dir.path(), pane);
 
         let here = handle(pane);
-        here.attach_host(plan(&file, &info, None));
+        attach(&here, plan(&file, &info, None));
         wait("the program's output here", || text(&here).contains("ready-1"));
         assert!(!here.is_shown_elsewhere());
         // An idle connection stays (the helper's wait for a hello is over).
@@ -176,7 +183,7 @@ mod tests {
         // over: the helper may not know yet that the one before is gone.)
         let show = |asks_key| {
             let h = handle(pane);
-            h.attach_host(HostPlan { steal: true, ..plan(&file, &info, asks_key) });
+            attach(&h, HostPlan { steal: true, ..plan(&file, &info, asks_key) });
             wait("the program's output", || text(&h).contains("ready-1"));
             h
         };
@@ -225,7 +232,7 @@ mod tests {
         // question, which bash says nothing about.
         say(&h, "ask");
         let late = handle(pane);
-        late.attach_host(plan(&file, &info, Some(true)));
+        attach(&late, plan(&file, &info, Some(true)));
         wait("the other terminal to pause", || late.is_shown_elsewhere());
         assert!(late.asks_for_key());
         h.write([3]);
@@ -252,7 +259,7 @@ mod tests {
         let info = start_helper(dir.path(), pane, program, args);
         let file = proto::conn_file(dir.path(), pane);
         let (here, events) = handle_with_events(pane);
-        here.attach_host(plan(&file, &info, None));
+        attach(&here, plan(&file, &info, None));
         wait("the program's output here", || text(&here).contains("ready-1"));
 
         // It goes there while another window shows it.

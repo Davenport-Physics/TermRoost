@@ -57,12 +57,18 @@ impl Runs {
 
     /// Records that `handle` runs `spec` now, in place of what ran before.
     /// Call before it starts: its output is watched from the first byte.
-    pub fn start(&mut self, spec: &RunSpec, handle: &TerminalHandle, events: async_channel::Sender<Event>) {
+    pub fn start(
+        &mut self,
+        spec: &RunSpec,
+        handle: &TerminalHandle,
+        events: async_channel::Sender<Event>,
+    ) -> Arc<Live> {
         if let Some(old) = self.0.remove(&handle.pane()) {
             old.end();
         }
         let live = Live::new(spec, handle.clone(), events);
-        self.0.insert(handle.pane(), live);
+        self.0.insert(handle.pane(), live.clone());
+        live
     }
 
     /// The terminal's program ended: its run no longer reloads.
@@ -125,9 +131,16 @@ impl Live {
         });
         if let Some(reload) = &live.reload {
             live.watch_output(reload);
-            live.watch_files(&spec.cwd, reload);
         }
         live
+    }
+
+    /// Watches the files in `dir`, where it runs, if it reloads when they
+    /// change. Waits for the disk.
+    pub fn watch(self: &Arc<Self>, dir: &Path) {
+        if let Some(reload) = &self.reload {
+            self.watch_files(dir, reload);
+        }
     }
 
     pub fn status(&self) -> RunStatus {
@@ -145,11 +158,11 @@ impl Live {
 
     /// No more reloading: the run ended or was replaced.
     fn end(&self) {
+        let reloaded = self.status.lock().unwrap().reload.take().is_some();
+        // After that, so a watcher only now made isn't kept (see `watch_files`).
         self.watcher.lock().unwrap().take();
         self.handle.set_output_hook(None);
-        let mut status = self.status.lock().unwrap();
-        if status.reload.take().is_some() {
-            drop(status);
+        if reloaded {
             self.changed();
         }
     }
@@ -171,6 +184,11 @@ impl Live {
         self.changed();
         if again {
             tracing::info!(pane = %self.pane, "ending a command at once");
+            self.handle.end_process("─── stopped ───");
+            return;
+        }
+        if self.handle.starting_since().is_some() {
+            tracing::info!(pane = %self.pane, "stopping a command before it started");
             self.handle.end_process("─── stopped ───");
             return;
         }
@@ -315,7 +333,13 @@ impl Live {
             }
         });
         match spawned {
-            Ok(_) => *self.watcher.lock().unwrap() = Some(watcher),
+            Ok(_) => {
+                let mut kept = self.watcher.lock().unwrap();
+                // Unless the run ended while its folders were gone through.
+                if self.status().reload.is_some() {
+                    *kept = Some(watcher);
+                }
+            }
             Err(e) => tracing::warn!(error = %e, "can't watch a command's files"),
         }
     }
@@ -394,5 +418,32 @@ mod tests {
         assert!(!counts(&event(EventKind::Access(AccessKind::Any), &dir.join("lib/main.dart")), dir, &reload()));
         assert!(!counts(&event(modify, Path::new("/elsewhere/main.dart")), dir, &reload()));
         assert!(!counts(&Err(notify::Error::generic("x")), dir, &reload()));
+    }
+    #[test]
+    fn stopped_before_it_started_it_never_runs() {
+        let (events, _said) = async_channel::unbounded();
+        let size = crate::session::GridSize::default();
+        let handle = TerminalHandle::new(PaneId(1), events.clone(), Default::default(), 100, size, Default::default());
+        let spec = RunSpec {
+            key: "own:1".into(),
+            name: "slow".into(),
+            invocation: crate::run::Invocation::Line("slow".into()),
+            cwd: std::env::temp_dir(),
+            env: Vec::new(),
+            stop_input: Some("q".into()),
+            reload: None,
+        };
+        let live = Live::new(&spec, handle.clone(), events);
+        let (go, ready) = mpsc::channel::<()>();
+        let (told, hears) = mpsc::channel();
+        let run = handle.start(Default::default(), move |start| {
+            ready.recv().unwrap();
+            told.send(start.is_wanted()).unwrap();
+        });
+        live.started(Some(run));
+        live.stop();
+        assert!(live.status().stopped && !handle.is_running());
+        go.send(()).unwrap();
+        assert!(!hears.recv_timeout(Duration::from_secs(10)).unwrap(), "still wanted");
     }
 }

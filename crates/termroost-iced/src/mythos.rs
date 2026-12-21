@@ -362,12 +362,27 @@ mod tests {
             ..Default::default()
         };
         let mut core = Core::open(config).unwrap();
-        let shell = if cfg!(windows) { "powershell -NoLogo -NoProfile -Command more.com" } else { "bash -c cat" };
-        core.dispatch(Command::SetDefaultShell(Some(shell.into()))).unwrap();
+        core.dispatch(Command::SetDefaultShell(Some(shell(true).into()))).unwrap();
         let work = dir.join("work");
         std::fs::create_dir_all(&work).unwrap();
         core.dispatch(Command::CreateProject { name: "p".into(), working_dir: work, shell: None, host: None }).unwrap();
         App::new(core, None).0
+    }
+
+    /// A shell that only reads what is typed, and can ask for a key, or
+    /// (`false`) can't.
+    fn shell(asks: bool) -> &'static str {
+        match (cfg!(windows), asks) {
+            (true, true) => "powershell -NoLogo -NoProfile -Command more.com",
+            (true, false) => "cmd /q",
+            (false, true) => "bash -c cat",
+            (false, false) => "sh -c cat",
+        }
+    }
+
+    /// Has the project's terminals start `shell`.
+    fn set_shell(app: &mut App, shell: &str) {
+        app.core.dispatch(Command::SetDefaultShell(Some(shell.into()))).unwrap();
     }
 
     /// Makes the project's folder a repository with one commit; `false`
@@ -545,9 +560,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let has_git = repo_in(dir.path());
         let mut app = app_in(dir.path());
-        // Its task can't be kept: a file is where the folder for it goes.
-        let in_the_way = dir.path().join("data/agent-tasks");
-        let block = || std::fs::write(&in_the_way, "").unwrap();
         let before = app.active_tab_id();
         let stays = |app: &App, task: &str| {
             assert!(form(app).error.is_some() && app.error.is_none());
@@ -555,8 +567,12 @@ mod tests {
             assert_eq!(app.active_tab_id(), before);
             assert_eq!(sessions(app), [("Session 1".into(), None)], "no empty session is left");
         };
-        block();
         send(&mut app, MythosMsg::Open);
+        // The project's shell is changed meanwhile to one that can't ask for
+        // the key. (A task that can't be saved is found out only once the
+        // dialog has gone, as the window doesn't wait for the disk: see the
+        // core's `busy_disk` tests.)
+        set_shell(&mut app, shell(false));
         send(&mut app, MythosMsg::InWorktree(false));
         type_task(&mut app, "Research Y");
         send(&mut app, MythosMsg::Start);
@@ -576,7 +592,7 @@ mod tests {
         let created = WorktreeMsg::Created { tab, branch, path: path.clone(), plan, base: None, result: Ok(()) };
         let _ = app.update(Message::Worktree(created));
         stays(&app, "Research Y");
-        std::fs::remove_file(&in_the_way).unwrap();
+        set_shell(&mut app, shell(true));
         send(&mut app, MythosMsg::Start);
         assert!(app.dialog.is_none());
         let s = app.core.state();

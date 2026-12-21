@@ -10,12 +10,16 @@
 //!
 //! Changes are gathered for a moment and passed on as the folders they
 //! happened in.
+//!
+//! Asking the system to watch a folder waits for the disk, so a thread does
+//! it: a busy disk doesn't hold up the window.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 // `::notify` is the crate; `crate::notify` is the app's desktop notifications.
@@ -78,24 +82,25 @@ impl Changes {
 
 /// The watches of the folders shown.
 pub struct FolderWatch {
-    watcher: Option<RecommendedWatcher>,
+    /// The thread that watches them, while there are any.
+    watching: Option<Watching>,
     /// The folders are on a remote host: none is watched, all are read again
     /// now and then (see [`FolderWatch::poll_only`]).
     remote: bool,
     /// The folders asked for, watched or not.
     wanted: HashSet<PathBuf>,
-    /// Those of them that could not be watched.
-    failed: HashSet<PathBuf>,
+    /// Those that couldn't be watched are tried again on the next [`set`](Self::set).
+    again: bool,
     changes: (async_channel::Sender<Changes>, async_channel::Receiver<Changes>),
 }
 
 impl Default for FolderWatch {
     fn default() -> Self {
         FolderWatch {
-            watcher: None,
+            watching: None,
             remote: false,
             wanted: HashSet::new(),
-            failed: HashSet::new(),
+            again: false,
             changes: async_channel::unbounded(),
         }
     }
@@ -104,10 +109,61 @@ impl Default for FolderWatch {
 impl std::fmt::Debug for FolderWatch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("FolderWatch")
-            .field("watching", &self.watcher.is_some())
+            .field("watching", &self.watching.is_some())
             .field("wanted", &self.wanted.len())
-            .field("failed", &self.failed.len())
+            .field("needs_poll", &self.needs_poll())
             .finish()
+    }
+}
+
+/// The thread that watches folders. It ends, and its watches with it, once
+/// this is dropped.
+struct Watching {
+    asks: mpsc::Sender<Ask>,
+    /// How many times it was asked.
+    asked: u64,
+    progress: Arc<Progress>,
+}
+
+/// Folders to watch, in place of those before.
+struct Ask {
+    number: u64,
+    wanted: HashSet<PathBuf>,
+    /// Try those again that couldn't be watched.
+    again: bool,
+}
+
+/// How far the thread that watches is.
+#[derive(Default)]
+struct Progress {
+    done: Mutex<Done>,
+    changed: Condvar,
+}
+
+#[derive(Default)]
+struct Done {
+    /// The last [`Ask`] it did.
+    number: u64,
+    /// Some of those folders could not be watched.
+    failed: bool,
+}
+
+impl Progress {
+    fn set(&self, done: Done) {
+        *self.done.lock().unwrap() = done;
+        self.changed.notify_all();
+    }
+}
+
+/// Waits for the folders last asked for to be watched (see [`FolderWatch::settled`]).
+pub struct Settled(Option<(Arc<Progress>, u64)>);
+
+impl Settled {
+    /// Blocks until they are, or aren't wanted any more.
+    pub fn wait(self) {
+        let Some((progress, number)) = self.0 else { return };
+        let done = progress.done.lock().unwrap();
+        drop(progress.changed.wait_while(done, |done| done.number < number).unwrap());
     }
 }
 
@@ -122,86 +178,144 @@ impl Hash for Subscribed {
 
 impl FolderWatch {
     /// Watches exactly the folders in `wanted` (each with what is inside it,
-    /// if [`WHOLE_TREE`]). Nothing wanted lets the watcher go.
+    /// if [`WHOLE_TREE`]), from a moment later on: see [`Self::settled`].
+    /// Nothing wanted lets the watcher go.
     pub fn set(&mut self, wanted: HashSet<PathBuf>) {
         if std::mem::take(&mut self.remote) {
             self.wanted.clear();
-            self.failed.clear();
         }
-        if wanted == self.wanted {
+        let again = std::mem::take(&mut self.again);
+        if wanted == self.wanted && !again {
             return;
-        }
-        if wanted.is_empty() {
-            self.watcher = None;
-            self.wanted.clear();
-            self.failed.clear();
-            return;
-        }
-        if self.watcher.is_none() {
-            match self.start() {
-                Ok(w) => self.watcher = Some(w),
-                Err(e) => tracing::warn!(error = ?e.kind, "could not watch folders"),
-            }
-        }
-        for gone in self.wanted.difference(&wanted) {
-            if !self.failed.remove(gone)
-                && let Some(w) = &mut self.watcher
-            {
-                let _ = w.unwatch(gone);
-            }
-        }
-        let mode = if WHOLE_TREE { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
-        for new in wanted.difference(&self.wanted) {
-            let watched = match &mut self.watcher {
-                Some(w) => w.watch(new, mode).map_err(|e| tracing::debug!(error = ?e.kind, "could not watch a folder")),
-                None => Err(()),
-            };
-            if watched.is_err() {
-                self.failed.insert(new.clone());
-            }
         }
         self.wanted = wanted;
+        if self.wanted.is_empty() {
+            self.watching = None;
+            return;
+        }
+        if self.watching.is_none() {
+            self.watching = Watching::start(self.changes.0.clone());
+        }
+        if let Some(watching) = &mut self.watching {
+            watching.ask(self.wanted.clone(), again);
+        }
     }
 
     /// Takes folders that can't be watched from here (those of a remote
     /// host): they are all read again now and then instead.
     pub fn poll_only(&mut self, wanted: HashSet<PathBuf>) {
-        self.watcher = None;
+        self.watching = None;
         self.remote = true;
-        self.failed = wanted.clone();
         self.wanted = wanted;
     }
 
     /// Some folder could not be watched: the folders shown have to be
     /// read now and then instead.
     pub fn needs_poll(&self) -> bool {
-        !self.failed.is_empty()
+        match &self.watching {
+            Some(watching) => watching.progress.done.lock().unwrap().failed,
+            None => !self.wanted.is_empty(),
+        }
     }
 
     /// The folders that could not be watched are tried again on the next [`set`](Self::set).
     pub fn retry(&mut self) {
-        for dir in self.failed.drain() {
-            self.wanted.remove(&dir);
-        }
+        self.again = !self.remote && self.needs_poll();
+    }
+
+    /// To wait, on another thread, for the folders last [`set`](Self::set) to
+    /// be watched: read after that, no change to them is missed.
+    pub fn settled(&self) -> Settled {
+        Settled(self.watching.as_ref().map(|w| (w.progress.clone(), w.asked)))
     }
 
     /// The changes, as they come.
     pub fn changes(&self) -> Subscribed {
         Subscribed(self.changes.1.clone())
     }
+}
 
-    /// A watcher whose events are gathered on a thread of its own. The
-    /// thread ends when the watcher is dropped.
-    fn start(&self) -> ::notify::Result<RecommendedWatcher> {
-        let (tx, rx) = mpsc::channel();
-        let watcher = ::notify::recommended_watcher(tx)?;
-        let out = self.changes.0.clone();
-        std::thread::Builder::new()
-            .name("folder-watch".into())
-            .spawn(move || gather(&rx, &out))
-            .map_err(::notify::Error::io)?;
-        Ok(watcher)
+impl Watching {
+    /// Starts the thread, which passes the changes on to `out`.
+    fn start(out: async_channel::Sender<Changes>) -> Option<Watching> {
+        let (asks, asked) = mpsc::channel();
+        let progress = Arc::new(Progress::default());
+        let told = progress.clone();
+        let spawned = std::thread::Builder::new().name("folder-watcher".into()).spawn(move || {
+            watch(&asked, &told, &out);
+            // Nobody waits for what isn't wanted any more.
+            told.set(Done { number: u64::MAX, failed: false });
+        });
+        match spawned {
+            Ok(_) => Some(Watching { asks, asked: 0, progress }),
+            Err(e) => {
+                tracing::warn!(error = %e, "no thread to watch folders");
+                None
+            }
+        }
     }
+
+    fn ask(&mut self, wanted: HashSet<PathBuf>, again: bool) {
+        self.asked += 1;
+        let _ = self.asks.send(Ask { number: self.asked, wanted, again });
+    }
+}
+
+/// Watches the folders asked for until nobody asks any more.
+fn watch(asks: &mpsc::Receiver<Ask>, progress: &Progress, out: &async_channel::Sender<Changes>) {
+    let mut watcher: Option<RecommendedWatcher> = None;
+    let mut watched: HashSet<PathBuf> = HashSet::new();
+    // Those of them that could not be watched.
+    let mut failed: HashSet<PathBuf> = HashSet::new();
+    while let Ok(mut ask) = asks.recv() {
+        // Only the last one counts: sessions switched past aren't watched.
+        while let Ok(newer) = asks.try_recv() {
+            ask = Ask { again: ask.again || newer.again, ..newer };
+        }
+        if ask.again {
+            for dir in failed.drain() {
+                watched.remove(&dir);
+            }
+        }
+        if watcher.is_none() {
+            match gathering_watcher(out) {
+                Ok(w) => watcher = Some(w),
+                Err(e) => tracing::warn!(error = ?e.kind, "could not watch folders"),
+            }
+        }
+        for gone in watched.difference(&ask.wanted) {
+            if !failed.remove(gone)
+                && let Some(w) = &mut watcher
+            {
+                let _ = w.unwatch(gone);
+            }
+        }
+        let mode = if WHOLE_TREE { RecursiveMode::Recursive } else { RecursiveMode::NonRecursive };
+        for new in ask.wanted.difference(&watched) {
+            let added = match &mut watcher {
+                Some(w) => w.watch(new, mode).map_err(|e| tracing::debug!(error = ?e.kind, "could not watch a folder")),
+                None => Err(()),
+            };
+            if added.is_err() {
+                failed.insert(new.clone());
+            }
+        }
+        watched = ask.wanted;
+        progress.set(Done { number: ask.number, failed: !failed.is_empty() });
+    }
+}
+
+/// A watcher whose events are gathered on a thread of its own. The thread
+/// ends when the watcher is dropped.
+fn gathering_watcher(out: &async_channel::Sender<Changes>) -> ::notify::Result<RecommendedWatcher> {
+    let (tx, rx) = mpsc::channel();
+    let watcher = ::notify::recommended_watcher(tx)?;
+    let out = out.clone();
+    std::thread::Builder::new()
+        .name("folder-watch".into())
+        .spawn(move || gather(&rx, &out))
+        .map_err(::notify::Error::io)?;
+    Ok(watcher)
 }
 
 /// Passes on the events from `rx` in batches: what comes within [`GATHER`]
@@ -319,6 +433,7 @@ mod tests {
             wanted.insert(root.join("sub"));
         }
         watch.set(wanted);
+        watch.settled().wait();
         assert!(!watch.needs_poll());
         let rx = watch.changes().0;
 
@@ -329,6 +444,7 @@ mod tests {
 
         // Letting go of the folders ends the watch (and its thread).
         watch.set(HashSet::new());
+        std::thread::sleep(GATHER);
         std::fs::write(root.join("c.txt"), "").unwrap();
         std::thread::sleep(GATHER * 3);
         assert!(rx.try_recv().is_err());
@@ -349,6 +465,7 @@ mod tests {
             wanted.extend([root.join("a"), root.join("a/deep")]);
         }
         watch.set(wanted);
+        watch.settled().wait();
         assert!(!watch.needs_poll());
         let rx = watch.changes().0;
         std::fs::write(root.join("a/deep/x.txt"), "").unwrap();
@@ -365,14 +482,17 @@ mod tests {
         let gone = dir.path().join("gone");
         let mut watch = FolderWatch::default();
         watch.set(HashSet::from([gone.clone()]));
+        watch.settled().wait();
         assert!(watch.needs_poll());
         // Not tried again on every look...
         std::fs::create_dir(&gone).unwrap();
         watch.set(HashSet::from([gone.clone()]));
+        watch.settled().wait();
         assert!(watch.needs_poll());
         // ...only when asked to.
         watch.retry();
         watch.set(HashSet::from([gone]));
+        watch.settled().wait();
         assert!(!watch.needs_poll());
     }
 }

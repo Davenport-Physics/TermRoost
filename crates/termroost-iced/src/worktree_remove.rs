@@ -1161,13 +1161,17 @@ mod tests {
         };
         let shell = |tab: TabId| {
             let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
-            app.core.terminal(pane).and_then(|t| t.shell_pid()).expect("a shell")
+            let terminal = app.core.terminal(pane).expect("a terminal");
+            // It starts in the background.
+            wait_for("a shell", || terminal.shell_pid().is_some());
+            terminal.shell_pid().unwrap()
         };
         // Its session's shell stops with it. What runs below another
         // terminal's, working elsewhere, is another program if it works there.
         let main = app.core.state().tabs.iter().find(|t| t.id != tab).unwrap().id;
-        assert_eq!(app.shells_leaving(None, &worktree), [shell(tab)]);
-        assert_ne!(shell(main), shell(tab));
+        let (here, elsewhere) = (shell(tab), shell(main));
+        assert_eq!(app.shells_leaving(None, &worktree), [here]);
+        assert_ne!(elsewhere, here);
     }
 
     /// Clicks the quick remove button of session `tab`, and has the

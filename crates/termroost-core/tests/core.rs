@@ -1026,7 +1026,12 @@ fn closed_terminals_end_their_shells() {
             panic!()
         };
         let pane = core.state().tab(tab).unwrap().layout.first_pane();
-        shells.extend(core.terminal(pane).and_then(|h| h.shell_pid()));
+        // A thread starts it.
+        wait_for(&mut core, Duration::from_secs(15), |c, _| {
+            let pid = c.terminal(pane).and_then(|h| h.shell_pid());
+            shells.extend(pid);
+            pid.is_some()
+        });
         core.dispatch(Command::DeleteTab(tab)).unwrap();
     }
     assert_eq!(shells.len(), 3);
@@ -1937,7 +1942,7 @@ fn programs_run_without_a_shell_and_end_their_terminal() {
     let mut core = open(dir.path());
     let (program, args) = if cfg!(windows) { ("cmd.exe", ["/c", "exit 4"]) } else { ("sh", ["-c", "exit 4"]) };
     let command = ShellCommand { program: program.into(), args: args.map(Into::into).to_vec() };
-    let handle = core.open_program_terminal(dir.path(), command, Vec::new(), GridSize::default()).unwrap();
+    let handle = core.open_program_terminal(dir.path(), command, Vec::new(), GridSize::default());
     let pane = handle.pane();
     assert!(pane.0 < 0, "outside the projects");
 
@@ -1955,5 +1960,11 @@ fn programs_run_without_a_shell_and_end_their_terminal() {
     core.close_scratch_terminal(pane);
 
     let missing = ShellCommand { program: "no-such-program-terminalrooster".into(), args: Vec::new() };
-    assert!(core.open_program_terminal(dir.path(), missing, Vec::new(), GridSize::default()).is_err());
+    let pane = core.open_program_terminal(dir.path(), missing, Vec::new(), GridSize::default()).pane();
+    wait_for(
+        &mut core,
+        Duration::from_secs(15),
+        |_, ev| matches!(ev, Some(Event::ProcessExited { pane: p, code: None }) if *p == pane),
+    );
+    core.close_scratch_terminal(pane);
 }

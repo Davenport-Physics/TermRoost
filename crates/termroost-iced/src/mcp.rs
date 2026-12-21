@@ -20,7 +20,7 @@ use termroost_core::{AppState, Command, Machine, Outcome, PaneId, ProjectId, Tab
 
 use crate::app::{App, Message};
 use crate::branches::unmerged_label;
-use crate::editor::{DocId, DocKind};
+use crate::editor::DocId;
 use crate::git_panel::shorten;
 use crate::sidebar::display_dir;
 use crate::tasks::one_line;
@@ -107,8 +107,13 @@ pub(crate) struct McpRemoval {
 pub(crate) struct McpOpening {
     call: Call,
     doc: DocId,
-    /// What the agent hears once the file is there to see.
-    opened: String,
+    /// The file and the session, as the agent is told of them.
+    name: String,
+    session: String,
+    /// The line it asked for.
+    line: Option<u32>,
+    /// The session wasn't the one on screen.
+    off_screen: bool,
 }
 
 impl App {
@@ -670,25 +675,14 @@ impl App {
         let session = session_name(s, session);
         tracing::info!(%tab, at_line = line.is_some(), "an agent opens a file");
         let (doc, reading) = self.open_file_in(tab, path, line);
-        let Some((doc, goes_to_lines)) = doc.and_then(|id| Some((id, self.doc(id)?.1.goes_to_lines()))) else {
+        let Some(doc) = doc else {
             call.answer(ToolResult::error(self.error.clone().unwrap_or_default()));
             return reading;
         };
-        let mut opened = match line {
-            Some(line) if goes_to_lines => format!("Opened {name} at line {line} in the session {session}."),
-            _ => format!("Opened {name} in the session {session}."),
-        };
-        if line.is_some() && !goes_to_lines {
-            opened.push_str(
-                " Pictures and media have no lines. An editor other than Neovim or Vim opens a file at its top.",
-            );
-        }
-        if self.active_tab_id() != Some(tab) {
-            opened.push_str(" That session is not the one on screen: the file shows once the user selects it.");
-        }
+        let off_screen = self.active_tab_id() != Some(tab);
         // Answered as the update ends, or once the file is read (see
         // `tell_opened`).
-        self.mcp_opening.push(McpOpening { call, doc, opened });
+        self.mcp_opening.push(McpOpening { call, doc, name, session, line, off_screen });
         reading
     }
 
@@ -698,19 +692,18 @@ impl App {
     }
 
     /// Tells the agents whose files are there to see now that they are.
-    /// One still being read is waited for; one closed meanwhile is let go
-    /// of, which tells its agent that nothing was done. Called after every
-    /// update.
+    /// One still being read, or whose editor is being started, is waited
+    /// for; one closed meanwhile is let go of, which tells its agent that
+    /// nothing was done. Called after every update.
     pub(crate) fn tell_opened(&mut self) {
-        if self.mcp_opening.is_empty() {
-            return;
-        }
         let editors = &self.editors;
-        let kind = |doc: DocId| editors.values().flat_map(|files| &files.open).find(|d| d.id == doc).map(|d| &d.kind);
-        self.mcp_opening.retain(|opening| match kind(opening.doc) {
-            Some(DocKind::Loading) => true,
-            Some(_) => {
-                opening.call.answer(ToolResult::ok(opening.opened.as_str()));
+        let open = |doc: DocId| editors.values().flat_map(|files| &files.open).find(|d| d.id == doc);
+        // It took the place of what was shown before for good.
+        self.shown_before.retain(|id, _| open(*id).is_some_and(|doc| doc.is_unopened()));
+        self.mcp_opening.retain(|opening| match open(opening.doc) {
+            Some(doc) if doc.is_unopened() => true,
+            Some(doc) => {
+                opening.call.answer(ToolResult::ok(opening.opened(doc.goes_to_lines())));
                 false
             }
             None => false,
@@ -725,6 +718,27 @@ impl App {
             }
             opening.doc != doc
         });
+    }
+}
+
+impl McpOpening {
+    /// What its agent is told once the file is open, in an editor that
+    /// `goes_to_lines` or one that doesn't.
+    fn opened(&self, goes_to_lines: bool) -> String {
+        let McpOpening { name, session, line, .. } = self;
+        let mut opened = match line {
+            Some(line) if goes_to_lines => format!("Opened {name} at line {line} in the session {session}."),
+            _ => format!("Opened {name} in the session {session}."),
+        };
+        if line.is_some() && !goes_to_lines {
+            opened.push_str(
+                " Pictures and media have no lines. An editor other than Neovim or Vim opens a file at its top.",
+            );
+        }
+        if self.off_screen {
+            opened.push_str(" That session is not the one on screen: the file shows once the user selects it.");
+        }
+        opened
     }
 }
 
@@ -967,7 +981,7 @@ mod tests {
     use termroost_core::{Config, Core};
 
     use super::*;
-    use crate::editor::{EditorMsg, FileEditor, OpenAs, OpenFile, disk, picture};
+    use crate::editor::{DocKind, EditorMsg, FileEditor, OpenAs, OpenFile, disk, picture};
     use crate::notify::{About, Level};
     use crate::side_panel::SideTab;
 
@@ -1008,7 +1022,15 @@ mod tests {
         let s = app.core.state();
         let tab = s.tabs_of(project).next().expect("a session").id;
         let pane = s.panes.values().find(|p| p.tab == tab).expect("a terminal").id;
-        let shell = app.core.terminal(pane).and_then(|t| t.shell_pid()).expect("a shell");
+        let terminal = app.core.terminal(pane).expect("started");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let shell = loop {
+            if let Some(pid) = terminal.shell_pid() {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < until, "a shell");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         // The agent, then the shell it was started from. No process has these ids.
         (tab, vec![u32::MAX, u32::MAX - 1, shell])
     }
@@ -1021,14 +1043,44 @@ mod tests {
         line: Option<u32>,
         ancestors: &[u32],
     ) -> async_channel::Receiver<ToolResult> {
+        let (msg, answered) = asking_for(app, path, line, ancestors);
+        let _ = app.update(msg);
+        answered
+    }
+
+    /// [`asks_for`], for a file a terminal editor opens: it is looked for,
+    /// and answered.
+    fn asks_for_in_an_editor(app: &mut App, path: &Path, line: Option<u32>, ancestors: &[u32]) -> ToolResult {
+        let (msg, answered) = asking_for(app, path, line, ancestors);
+        crate::run_through(app, msg);
+        // Its terminal says how starting it went.
+        let events = app.core.events();
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            if let Ok(answer) = answered.try_recv() {
+                return answer;
+            }
+            assert!(std::time::Instant::now() < until, "no answer");
+            match events.try_recv() {
+                Ok(event) => crate::run_through(app, Message::Core(event)),
+                Err(_) => std::thread::sleep(std::time::Duration::from_millis(10)),
+            }
+        }
+    }
+
+    fn asking_for(
+        app: &App,
+        path: &Path,
+        line: Option<u32>,
+        ancestors: &[u32],
+    ) -> (Message, async_channel::Receiver<ToolResult>) {
         let (call, answered) = Call::new(Tool::OpenFile { path: path.into(), line }, ancestors.to_vec());
         let msg = match app.opens_in(ancestors, None) {
             Some((tab, root)) => McpMsg::Found(call, tab, line, find(&Machine::Local, path, &root)),
             // Answered at once.
             None => McpMsg::Call(call),
         };
-        let _ = app.update(Message::Mcp(msg));
-        answered
+        (Message::Mcp(msg), answered)
     }
 
     /// The file shown in session `tab`, read as the thread would read it.
@@ -1200,17 +1252,35 @@ mod tests {
         // An editor that does not start.
         app.prefs.file_editor = FileEditor::Terminal;
         app.prefs.editor_command = "no-such-editor-anywhere".into();
-        let refused = asks_for(&mut app, &text, None, &from).try_recv().unwrap();
+        let refused = asks_for_in_an_editor(&mut app, &text, None, &from);
         assert!(refused.is_error && refused.text.contains("no-such-editor-anywhere"), "{refused:?}");
         assert_eq!(open(&app), 0);
+
+        // One that is found, but can't be run: what was shown is back.
+        if cfg!(unix) {
+            let script = dir.path().join("not-executable.sh");
+            std::fs::write(&script, "").unwrap();
+            std::fs::write(root.join("c.rs"), "x\n").unwrap();
+            app.prefs.file_editor = FileEditor::Builtin;
+            let _ = asks_for(&mut app, &text, None, &from);
+            read_shown(&mut app, tab);
+            let _ = app.update(Message::Editor(EditorMsg::Show(None)));
+            app.prefs.file_editor = FileEditor::Terminal;
+            app.prefs.editor_command = script.display().to_string();
+            let refused = asks_for_in_an_editor(&mut app, &root.join("c.rs"), None, &from);
+            assert!(refused.is_error && refused.text.contains("not-executable.sh"), "{refused:?}");
+            assert_eq!((open(&app), app.editors[&tab].shown), (1, None), "the terminals, not the other file");
+            assert!(app.shown_before.is_empty());
+            let left = app.editors[&tab].open[0].id;
+            let _ = app.update(Message::Editor(EditorMsg::Discard(vec![left])));
+            app.prefs.editor_command = "no-such-editor-anywhere".into();
+        }
 
         // Nor does it for a picture that can't be drawn, which would open
         // as text.
         let drawing = root.join("drawing.svg");
         std::fs::write(&drawing, "<svg").unwrap();
-        let answered = asks_for(&mut app, &drawing, None, &from);
-        read_shown(&mut app, tab);
-        let refused = answered.try_recv().unwrap();
+        let refused = asks_for_in_an_editor(&mut app, &drawing, None, &from);
         assert!(refused.is_error && refused.text.contains("no-such-editor-anywhere"), "{refused:?}");
         assert_eq!(open(&app), 0);
 
@@ -1218,7 +1288,7 @@ mod tests {
         let kept = DocId::of(900);
         let files = app.editors.entry(tab).or_default();
         files.open.push(OpenFile { id: kept, path: text.clone(), kind: DocKind::Restored(OpenAs::Terminal) });
-        let refused = asks_for(&mut app, &text, None, &from).try_recv().unwrap();
+        let refused = asks_for_in_an_editor(&mut app, &text, None, &from);
         assert!(refused.is_error && refused.text.contains("no-such-editor-anywhere"), "{refused:?}");
         assert_eq!(open(&app), 0);
 
@@ -1250,7 +1320,7 @@ mod tests {
             std::fs::write(&text, "x\n").unwrap();
             app.prefs.file_editor = FileEditor::Terminal;
             app.prefs.editor_command = "cat".into();
-            let opened = asks_for(&mut app, &text, Some(3), &from).try_recv().unwrap();
+            let opened = asks_for_in_an_editor(&mut app, &text, Some(3), &from);
             assert!(!opened.is_error, "{opened:?}");
             assert!(opened.text.starts_with("Opened a.rs in the session ") && opened.text.ends_with(not_at));
         }

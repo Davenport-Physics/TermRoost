@@ -263,7 +263,8 @@ mod tests {
         // A real terminal that waits for input, independent of which editors are installed.
         app.prefs.file_editor = crate::editor::FileEditor::Terminal;
         app.prefs.editor_command = if cfg!(windows) { "cmd /d /k type" } else { "sh -c \"exec cat\"" }.into();
-        let _ = app.open_file(edited);
+        let opened = app.open_file(edited);
+        crate::run_task(&mut app, opened);
         let pane = app.shown_editor_pane().unwrap();
         let id = app.shown_doc().unwrap().id;
         let mut ui = simulator(&app);

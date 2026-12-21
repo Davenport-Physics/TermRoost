@@ -142,8 +142,8 @@ fn main() -> iced::Result {
         drop(log_guard);
         std::process::exit(code);
     }
-    // Flushes the log file when main returns.
-    let _log_guard = logging::init(data_dir.as_deref());
+    // Flushes the logs when main returns.
+    let log_guards = logging::init(data_dir.as_deref());
     tracing::info!(version = env!("CARGO_PKG_VERSION"), "TerminalRooster starting");
     // Lets desktops show the icon for a build run without installing a package.
     #[cfg(target_os = "linux")]
@@ -152,6 +152,7 @@ fn main() -> iced::Result {
     if std::env::var_os("WAYLAND_DISPLAY").is_none() && std::env::var_os("DISPLAY").is_none() {
         tracing::error!("no display: neither WAYLAND_DISPLAY nor DISPLAY is set");
         eprintln!("terminalrooster: no graphical session found (neither WAYLAND_DISPLAY nor DISPLAY is set)");
+        drop(log_guards);
         std::process::exit(1);
     }
 
@@ -179,6 +180,7 @@ fn main() -> iced::Result {
                 .set_description(e.to_string())
                 .set_level(rfd::MessageLevel::Error)
                 .show();
+            drop(log_guards);
             std::process::exit(1);
         }
     };
@@ -232,4 +234,26 @@ fn main() -> iced::Result {
     let result = application.run();
     tracing::info!("TerminalRooster exited");
     result
+}
+
+/// Has a test's app handle `message`, and all that comes of it: what threads
+/// read is waited for.
+#[cfg(test)]
+pub(crate) fn run_through(app: &mut App, message: app::Message) {
+    let task = app.update(message);
+    run_task(app, task);
+}
+
+/// Has a test's app handle all that comes of `task`.
+#[cfg(test)]
+pub(crate) fn run_task(app: &mut App, task: iced::Task<app::Message>) {
+    use iced_test::futures::futures::{StreamExt, executor::block_on};
+    use iced_test::runtime;
+
+    let Some(mut actions) = runtime::task::into_stream(task) else { return };
+    while let Some(action) = block_on(actions.next()) {
+        if let runtime::Action::Output(message) = action {
+            run_through(app, message);
+        }
+    }
 }

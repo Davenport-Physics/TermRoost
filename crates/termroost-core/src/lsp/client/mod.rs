@@ -349,8 +349,60 @@ pub struct Hub {
     next_server: u32,
     next_request: u64,
     installed: Installed,
+    /// How often something was installed, or removed, since the start.
+    installs: u64,
     /// How often a server ended by itself, by name and folder.
     ended: HashMap<(&'static str, String), u32>,
+}
+
+/// Which servers are for a file, and how they are run here, as the disk says
+/// (see [`Hub::look_up`]).
+#[derive(Clone, Debug)]
+pub struct LookedUp {
+    primary: Option<Target>,
+    secondary: Option<Target>,
+    /// How to run each, if it is installed.
+    runs: Vec<(Target, super::Server)>,
+    /// Those a running server serves already: not looked for.
+    served: Vec<Target>,
+    /// How often something was installed before it was looked up.
+    installs: u64,
+}
+
+impl LookedUp {
+    /// `running`: the servers that run, by name and folder.
+    fn of(installed: Installed, path: &Path, running: &[(&'static str, String)], installs: u64) -> LookedUp {
+        let primary = setup::target(path);
+        let secondary = setup::tailwind(path, primary.as_ref());
+        let (served, rest): (Vec<&Target>, Vec<&Target>) = primary
+            .iter()
+            .chain(&secondary)
+            .partition(|t| matches!(&t.root, Root::Dir(root) if running.contains(&(t.server, uri::key(root)))));
+        let runs = rest.into_iter().filter_map(|t| Some((t.clone(), how_to_run(installed, t)?))).collect();
+        let served = served.into_iter().cloned().collect();
+        LookedUp { primary, secondary, runs, served, installs }
+    }
+}
+
+/// How the server of `target` is run in its project; `None` when it isn't installed.
+fn how_to_run(installed: Installed, target: &Target) -> Option<super::Server> {
+    let Root::Dir(root) = &target.root else { return None };
+    let mut how = installed().remove(target.server)?;
+    if target.package == Package::OCaml && !how.cmd.iter().any(|arg| arg == "--root") {
+        if root.join("_opam").join("bin").join(format!("ocamllsp{}", std::env::consts::EXE_SUFFIX)).is_file() {
+            how.cmd.truncate(1);
+            how.cmd.extend(["exec", "--", "ocamllsp"].map(String::from));
+        } else if !how.cmd.iter().any(|arg| arg == "--switch") {
+            return None;
+        }
+    }
+    if target.package == Package::Python {
+        let python = if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" };
+        if let Some(venv) = [".venv", "venv"].iter().map(|dir| root.join(dir).join(python)).find(|p| p.is_file()) {
+            how.settings.get_or_insert_with(|| json!({}))["python"]["pythonPath"] = json!(venv);
+        }
+    }
+    Some(how)
 }
 
 impl Default for Hub {
@@ -385,6 +437,7 @@ impl Hub {
             next_server: 0,
             next_request: 0,
             installed,
+            installs: 0,
             ended: HashMap::new(),
         }
     }
@@ -441,18 +494,47 @@ impl Hub {
     /// A file is open in an editor, with this text: its server is started
     /// if none runs for its project, and told of it. For a file open
     /// already this is [`Hub::change`].
+    /// Looks on the disk for what [`Hub::open_found`] needs to know.
     pub fn open(&mut self, path: &Path, text: String) {
+        let found = self.look_up()(path);
+        self.open_found(path, text, &found);
+    }
+
+    /// Looks for the servers of a file, for [`Hub::open_found`]. It goes
+    /// through the folders programs are in, which waits for the disk: call
+    /// what this returns on a thread.
+    pub fn look_up(&self) -> impl FnOnce(&Path) -> LookedUp + Send + 'static {
+        let (installed, installs, running) = (self.installed, self.installs, self.running());
+        move |path| LookedUp::of(installed, path, &running, installs)
+    }
+
+    /// The servers that run, by name and folder.
+    fn running(&self) -> Vec<(&'static str, String)> {
+        let runs = self.servers.iter().filter(|s| !matches!(s.state, State::Stopping(_)));
+        runs.map(|s| (s.name, uri::key(&s.root))).collect()
+    }
+
+    /// Whether what was looked up still holds: nothing was installed since,
+    /// and the servers that ran still do. If not, look again.
+    pub fn is_current(&self, found: &LookedUp) -> bool {
+        let running = self.running();
+        let runs = |t: &Target| matches!(&t.root, Root::Dir(root) if running.contains(&(t.server, uri::key(root))));
+        found.installs == self.installs && found.served.iter().all(runs)
+    }
+
+    /// [`Hub::open`] for a file whose servers were looked up.
+    pub fn open_found(&mut self, path: &Path, text: String, found: &LookedUp) {
         let key = uri::key(path);
         let looked_into = self.docs.get(&key).map(|d| (d.edited, d.lookers, same_lines(&d.text, &text)));
         match looked_into {
-            None => self.add(path, text, true),
+            None => self.add(path, text, Some(found)),
             Some((true, ..)) => self.change(path, text),
             // Nobody wanted to know what is wrong in it until now: opened
             // anew, its server says that again, and one for suggestions is
             // found too.
             Some((false, lookers, same)) => {
                 self.forget(path);
-                self.add(path, text, true);
+                self.add(path, text, Some(found));
                 if let Some(doc) = self.docs.get_mut(&key) {
                     doc.lookers = lookers;
                     doc.other_text = !same;
@@ -472,7 +554,7 @@ impl Hub {
             Some(doc) if doc.edited && !same_lines(&doc.text, text) => return false,
             Some(doc) if doc.edited => {}
             Some(_) => self.set_text(path, text.to_owned()),
-            None => self.add(path, text.to_owned(), false),
+            None => self.add(path, text.to_owned(), None),
         }
         let Some(doc) = self.docs.get_mut(&key) else { return false };
         doc.lookers += 1;
@@ -501,14 +583,18 @@ impl Hub {
         }
     }
 
-    fn add(&mut self, path: &Path, text: String, edited: bool) {
+    /// `found`: for a file open in an editor, its servers.
+    fn add(&mut self, path: &Path, text: String, found: Option<&LookedUp>) {
         let key = uri::key(path);
-        let primary = setup::target(path);
-        let mut secondary = if edited { setup::tailwind(path, primary.as_ref()) } else { None };
+        let (primary, mut secondary) = match found {
+            Some(found) => (found.primary.clone(), found.secondary.clone()),
+            None => (setup::target(path), None),
+        };
+        let edited = found.is_some();
         let Some(target) = primary.or_else(|| secondary.take()) else { return };
-        let with = self.attach(&target);
+        let with = self.attach(&target, found);
         let secondary = secondary.map(|t| {
-            let with = self.attach(&t);
+            let with = self.attach(&t, found);
             (t, with)
         });
         let doc = Doc {
@@ -733,8 +819,8 @@ impl Hub {
     }
 
     /// The server a file with `target` is with: the one that runs for its
-    /// project, or one started now.
-    fn attach(&mut self, target: &Target) -> With {
+    /// project, or one started now, as `found` says if it was looked up.
+    fn attach(&mut self, target: &Target, found: Option<&LookedUp>) -> With {
         let running = |s: &&Server| s.name == target.server && !matches!(s.state, State::Stopping(_));
         let root = match &target.root {
             Root::Running => {
@@ -749,33 +835,16 @@ impl Hub {
         if self.ended.get(&(target.server, root_key)).is_some_and(|n| *n >= MAX_STARTS) {
             return With::Failed;
         }
-        let Some(mut how) = (self.installed)().remove(target.server) else { return With::NotInstalled };
-        if target.package == Package::OCaml && !how.cmd.iter().any(|arg| arg == "--root") {
-            if root.join("_opam").join("bin").join(format!("ocamllsp{}", std::env::consts::EXE_SUFFIX)).is_file() {
-                how.cmd.truncate(1);
-                how.cmd.extend(["exec", "--", "ocamllsp"].map(String::from));
-            } else if !how.cmd.iter().any(|arg| arg == "--switch") {
-                return With::NotInstalled;
-            }
-        }
-        if target.package == Package::Python {
-            let python = if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" };
-            if let Some(venv) = [".venv", "venv"].iter().map(|dir| root.join(dir).join(python)).find(|p| p.is_file()) {
-                how.settings.get_or_insert_with(|| json!({}))["python"]["pythonPath"] = json!(venv);
-            }
-        }
+        let how = match found {
+            Some(found) => found.runs.iter().find(|(t, _)| t == target).map(|(_, how)| how.clone()),
+            None => how_to_run(self.installed, target),
+        };
+        let Some(how) = how else { return With::NotInstalled };
         self.next_server += 1;
         let id = ServerId(self.next_server);
-        match Server::spawn(id, target.server, root, &how, self.incoming.0.clone()) {
-            Ok(server) => {
-                self.started(server, how.settings.as_ref());
-                With::Server(id)
-            }
-            Err(e) => {
-                tracing::warn!(server = target.server, error = %e, "could not start a language server");
-                With::Failed
-            }
-        }
+        let server = Server::spawn(id, target.server, root, &how, self.incoming.0.clone());
+        self.started(server, how.settings.as_ref());
+        With::Server(id)
     }
 
     /// A server's process runs: it is asked how it works, and kept.
@@ -800,6 +869,7 @@ impl Hub {
     /// Servers were installed (or removed): files whose server wasn't
     /// there get one now.
     pub fn installed_changed(&mut self) {
+        self.installs += 1;
         let mut waiting = Vec::new();
         for (key, doc) in &self.docs {
             if doc.with == With::NotInstalled {
@@ -810,7 +880,7 @@ impl Hub {
             }
         }
         for (key, target, secondary) in waiting {
-            let with = self.attach(&target);
+            let with = self.attach(&target, None);
             if let Some(doc) = self.docs.get_mut(&key) {
                 if secondary {
                     doc.secondary = Some((target, with));

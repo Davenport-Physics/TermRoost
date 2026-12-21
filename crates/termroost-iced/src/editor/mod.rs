@@ -151,6 +151,16 @@ impl OpenFile {
         !matches!(self.kind, DocKind::Commit(_) | DocKind::Changes(_) | DocKind::Map(_))
     }
 
+    /// Whether there is nothing of it to see yet: it is being read, or its
+    /// terminal editor started, which may have failed.
+    pub fn is_unopened(&self) -> bool {
+        match &self.kind {
+            DocKind::Loading => true,
+            DocKind::Terminal { handle, .. } => handle.starting_since().is_some() || handle.start_error().is_some(),
+            _ => false,
+        }
+    }
+
     /// Whether it goes to a line it is sent to (see `App::go_to_line`):
     /// text does, in the built-in editor, Neovim or Vim.
     pub fn goes_to_lines(&self) -> bool {
@@ -182,7 +192,6 @@ pub enum DocKind {
         handle: TerminalHandle,
         /// The editor's name, e.g. `nvim`.
         name: String,
-        started: Instant,
         /// What serves the file's languages, in Terminal Rooster's setup.
         languages: Vec<lsp::Package>,
         /// The file a Neovim with Terminal Rooster's setup writes usages to,
@@ -311,6 +320,10 @@ pub enum EditorMsg {
     Discard(Vec<DocId>),
     /// A file was read (or can't be edited, and why).
     Loaded(DocId, Result<FileText, String>),
+    /// A terminal editor for a file was looked for (see `App::find_editor`).
+    EditorFound(DocId, Result<Option<Box<FoundEditor>>, String>),
+    /// The language servers for a file just read were looked for.
+    ServersFound(DocId, Box<lsp::client::LookedUp>),
     /// Something done in the editor: typing, moving, selecting, scrolling.
     Action(DocId, text_editor::Action),
     /// Move the cursor of a file in the built-in editor to a line (from
@@ -404,6 +417,24 @@ pub enum EditorMsg {
     Compared(DocId, u64, String, Vec<(usize, LineChange)>),
 }
 
+/// A terminal editor of this computer, ready to open a file.
+#[derive(Clone, Debug)]
+pub struct FoundEditor {
+    launch: external::Launch,
+    /// Neovim runs with Terminal Rooster's setup.
+    use_setup: bool,
+    /// The languages of the file, if the setup gives it support for them.
+    languages: Vec<lsp::Package>,
+    /// Where Neovim lists usages for the panel.
+    usages: Option<PathBuf>,
+}
+
+/// Whether Neovim runs with Terminal Rooster's setup, by the setting for it
+/// (see [`App::nvim_setup_on`]). Looks for a configuration on the disk.
+fn setup_on(setting: Option<bool>) -> bool {
+    setting.unwrap_or_else(|| lsp::nvim::own_config().is_none())
+}
+
 impl EditorMsg {
     /// Whether the message may be logged: some carry what is in a file or
     /// what the user types. Zooming isn't, as it comes with every move of
@@ -412,6 +443,8 @@ impl EditorMsg {
         !matches!(
             self,
             EditorMsg::Loaded(..)
+                | EditorMsg::EditorFound(..)
+                | EditorMsg::ServersFound(..)
                 | EditorMsg::Action(..)
                 | EditorMsg::Reloaded(..)
                 | EditorMsg::PictureLoaded(..)
@@ -471,7 +504,7 @@ impl App {
     /// A file or folder moved from `from` to `to` in the Files tab: the files
     /// open from it go with it. Not those in a terminal editor, which keeps
     /// the file it opened.
-    pub(crate) fn follow_moved_docs(&mut self, from: &Path, to: &Path) {
+    pub(crate) fn follow_moved_docs(&mut self, from: &Path, to: &Path) -> Task<Message> {
         let mut moved = Vec::new();
         for doc in self.editors.values_mut().flat_map(|f| &mut f.open) {
             if !doc.is_file() || matches!(doc.kind, DocKind::Terminal { .. }) {
@@ -487,10 +520,10 @@ impl App {
         }
         // Its language server knows a file by where it is: as one closed,
         // and another opened.
-        for (id, old) in moved {
+        Task::batch(moved.into_iter().map(|(id, old)| {
             self.lsp.hub.close(&old);
-            let _ = self.lsp_open(id);
-        }
+            self.lsp_open(id)
+        }))
     }
 
     /// A file or folder was deleted in the Files tab: the files open from it
@@ -551,7 +584,7 @@ impl App {
         if !std::mem::take(&mut self.open_files_dirty) {
             return None;
         }
-        serde_json::to_string(&saved::Saved::of(&self.editors)).ok()
+        serde_json::to_string(&saved::Saved::of(&self.editors, |id| self.finding_editors.contains_key(&id))).ok()
     }
 
     /// The key [`App::take_open_files_value`] is stored under.
@@ -583,20 +616,10 @@ impl App {
                 _ => self.read_doc(id, path),
             };
         }
-        let line = self.go_to.remove(&id);
-        let wanted = match self.launch_editor(tab, &path, line) {
-            Some((kind, wanted)) => {
-                if let Some(doc) = self.doc_mut(id) {
-                    doc.kind = kind;
-                }
-                wanted
-            }
-            None => {
-                self.close_unstarted(id);
-                Task::none()
-            }
-        };
-        Task::batch([self.focus_active(), wanted])
+        if let Some(doc) = self.doc_mut(id) {
+            doc.kind = DocKind::Loading;
+        }
+        self.find_editor(id, tab, &path)
     }
 
     pub(crate) fn doc(&self, id: DocId) -> Option<(TabId, &OpenFile)> {
@@ -696,11 +719,21 @@ impl App {
     /// at once with an error probably couldn't start; the banner says so.
     pub(crate) fn editor_exited(&mut self, pane: PaneId, code: Option<i32>) -> Option<Task<Message>> {
         let id = self.editor_in(pane)?;
-        if let Some(OpenFile { kind: DocKind::Terminal { name, started, .. }, .. }) = self.doc_mut(id)
-            && started.elapsed() < std::time::Duration::from_secs(3)
-            && code.is_some_and(|c| c != 0)
-        {
-            self.error = Some(format!("{name} ended right away (exit code {}).", code.unwrap_or_default()));
+        let Some((tab, OpenFile { path, kind: DocKind::Terminal { name, handle, .. }, .. })) = self.doc(id) else {
+            return None;
+        };
+        if let Some(why) = handle.start_error() {
+            // However long that took: it was never there.
+            self.error = Some(format!("Can't open {} in an editor: {why}.", self.file_label(Some(tab), path)));
+            self.close_unstarted(id);
+            return Some(self.focus_active());
+        }
+        let at_once = handle.ran_at().is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3));
+        if at_once && code != Some(0) {
+            self.error = Some(match code {
+                Some(code) => format!("{name} ended right away (exit code {code})."),
+                None => format!("{name} ended right away."),
+            });
         }
         self.close_doc(id);
         Some(self.focus_active())
@@ -799,8 +832,7 @@ impl App {
 
     /// Opens a file as [`App::open_file_at`] does, in session `tab`, which
     /// need not be the visible one: the file is then shown once the session
-    /// is. The keyboard stays where it is. Returns the open file too, or
-    /// `None` when its editor didn't start (the banner says why).
+    /// is. The keyboard stays where it is. Returns the open file too.
     pub(crate) fn open_file_in(
         &mut self,
         tab: TabId,
@@ -819,13 +851,6 @@ impl App {
         // The viewer and player are independent of the choice of editor.
         let picture = picture::kind_of(&path).is_some();
         let media = media::kind_of(&path).is_some();
-        if self.prefs.file_editor == FileEditor::Terminal && !picture && !media {
-            let Some((kind, wanted)) = self.launch_editor(tab, &path, line) else { return (None, Task::none()) };
-            let files = self.editors.entry(tab).or_default();
-            files.open.push(OpenFile { id, path, kind });
-            files.shown = Some(id);
-            return (Some(id), wanted);
-        }
         let files = self.editors.entry(tab).or_default();
         let before = files.shown.replace(id);
         files.open.push(OpenFile { id, path: path.clone(), kind: DocKind::Loading });
@@ -838,6 +863,9 @@ impl App {
         }
         if let Some(line) = line {
             self.go_to.insert(id, line);
+        }
+        if self.prefs.file_editor == FileEditor::Terminal {
+            return (Some(id), self.find_editor(id, tab, &path));
         }
         (Some(id), self.read_doc(id, path))
     }
@@ -938,20 +966,10 @@ impl App {
     fn open_as_text(&mut self, id: DocId) -> Task<Message> {
         let Some((tab, doc)) = self.doc(id) else { return Task::none() };
         let path = doc.path.clone();
-        let unread = matches!(doc.kind, DocKind::Loading);
         self.open_files_dirty = true;
         if self.prefs.file_editor == FileEditor::Terminal {
-            let Some((kind, wanted)) = self.launch_editor(tab, &path, None) else {
-                // A picture that could not be drawn has nothing left to show.
-                if unread {
-                    self.close_unstarted(id);
-                }
-                return Task::none();
-            };
-            if let Some(doc) = self.doc_mut(id) {
-                doc.kind = kind;
-            }
-            return Task::batch([self.focus_shown(id), wanted]);
+            // What it shows stays until the editor takes its place.
+            return self.find_editor(id, tab, &path);
         }
         if let Some(doc) = self.doc_mut(id) {
             doc.kind = DocKind::Loading;
@@ -974,80 +992,118 @@ impl App {
     /// Whether Neovim runs with Terminal Rooster's setup: as the settings
     /// say, else unless the user has a configuration of their own.
     pub(crate) fn nvim_setup_on(&self) -> bool {
-        self.prefs.nvim_setup.unwrap_or_else(|| lsp::nvim::own_config().is_none())
+        setup_on(self.prefs.nvim_setup)
     }
 
-    /// Starts Neovim or Vim (or the editor command set) on `path`, at
-    /// `line` if given, in a terminal in session `tab`'s folder, and looks
-    /// at whether the file's languages have support. `None`, with a banner
-    /// saying why, when it can't.
-    fn launch_editor(&mut self, tab: TabId, path: &Path, line: Option<u32>) -> Option<(DocKind, Task<Message>)> {
+    /// Has Neovim or Vim (or the editor command set) open file `id`, in a
+    /// terminal in session `tab`'s folder. Finding it and writing its setup
+    /// waits for the disk, so a thread does that, and looks at whether the
+    /// file's languages have support; then [`App::editor_found`] starts it.
+    fn find_editor(&mut self, id: DocId, tab: TabId, path: &Path) -> Task<Message> {
         let s = self.core.state();
-        let root = s.tab(tab).map(|t| s.tab_working_dir(t))?;
-        let machine = self.core.tab_machine(tab);
-        // The setup is written on this computer, for the Neovim here.
-        let use_setup = self.nvim_setup_on() && !machine.is_remote();
-        self.nvim_setup_now = use_setup;
-        let settings = self.nvim_settings();
-        let colors = self.nvim_colors();
-        let mut with_setup = false;
-        let setup = || {
-            if !use_setup {
-                return None;
-            }
-            match lsp::nvim::prepare(settings, &colors) {
-                Ok(init) => {
-                    with_setup = true;
-                    Some(init)
+        let Some(root) = s.tab(tab).map(|t| s.tab_working_dir(t)) else { return Task::none() };
+        // Asked again while it is looked for: one editor is enough.
+        if self.finding_editors.contains_key(&id) {
+            return Task::none();
+        }
+        self.finding_editors.insert(id, (path.to_path_buf(), root.clone()));
+        let found = move |found| Message::Editor(EditorMsg::EditorFound(id, found));
+        if self.core.tab_machine(tab).is_remote() {
+            // The host's own, over SSH.
+            return Task::done(found(Ok(None)));
+        }
+        let (path, setting, setup) = (path.to_path_buf(), self.prefs.editor_command.clone(), self.prefs.nvim_setup);
+        let usages = self.new_usages_file();
+        lsp::nvim::want(self.nvim_settings(), self.nvim_colors());
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let use_setup = setup_on(setup);
+            let mut with_setup = false;
+            let write_setup = || {
+                if !use_setup {
+                    return None;
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, "could not write Terminal Rooster's Neovim setup");
-                    None
+                match lsp::nvim::prepare() {
+                    Ok(init) => {
+                        with_setup = true;
+                        Some(init)
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not write Terminal Rooster's Neovim setup");
+                        None
+                    }
                 }
-            }
-        };
-        let launch = match &machine {
-            // On the host, over SSH of its own: the editor there, in the folder there.
-            termroost_core::Machine::Remote(host) => {
-                Ok(external::launch_over_ssh(host.name(), path, &root, line, host.is_windows()))
-            }
-            termroost_core::Machine::Local => external::launch_here(&self.prefs.editor_command, path, &root, setup)
-                .map(|l| match line {
-                    Some(line) => l.at_line(line),
-                    None => l,
-                }),
-        };
-        let mut launch = match launch {
-            Ok(l) => l,
+            };
+            let launch = external::launch_here(&setting, &path, &root, write_setup);
+            let found = launch.map(|launch| {
+                // Language support is the setup's: Neovim with another
+                // configuration has none of it.
+                let languages = if with_setup { lsp::for_file(&path) } else { Vec::new() };
+                let folder = |file: &PathBuf| file.parent().is_some_and(|dir| std::fs::create_dir_all(dir).is_ok());
+                let usages = usages.filter(|file| with_setup && folder(file));
+                Some(Box::new(FoundEditor { launch, use_setup, languages, usages }))
+            });
+            let _ = tx.send_blocking(found);
+        });
+        Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("finding it stopped".into())) }, found)
+    }
+
+    /// The editor for file `id` was found (`None`: the one on its host), or
+    /// can't be started: the banner says why.
+    fn editor_found(&mut self, id: DocId, found: Result<Option<Box<FoundEditor>>, String>) -> Task<Message> {
+        let Some(sought) = self.finding_editors.remove(&id) else { return Task::none() };
+        let Some((tab, doc)) = self.doc(id) else { return Task::none() };
+        let (path, unread) = (doc.path.clone(), matches!(doc.kind, DocKind::Loading));
+        let s = self.core.state();
+        let Some(root) = s.tab(tab).map(|t| s.tab_working_dir(t)) else { return Task::none() };
+        if sought != (path.clone(), root.clone()) {
+            // The file was renamed or its session moved meanwhile: what was
+            // found would open the wrong one.
+            return self.find_editor(id, tab, &path);
+        }
+        let found = match found {
+            Ok(found) => found,
             Err(e) => {
-                self.error = Some(format!("Can't open {} in an editor: {e}.", self.file_label(Some(tab), path)));
-                return None;
+                self.error = Some(format!("Can't open {} in an editor: {e}.", self.file_label(Some(tab), &path)));
+                // It has nothing to show.
+                if unread {
+                    self.close_unstarted(id);
+                }
+                return Task::none();
             }
         };
-        // Language support is the setup's: Neovim with another configuration
-        // has none of it.
-        let languages = if with_setup { lsp::for_file(path) } else { Vec::new() };
-        let usages = if with_setup { self.new_usages_file() } else { None };
+        let line = self.go_to.remove(&id);
+        let machine = self.core.tab_machine(tab);
+        // A remote session's folder isn't here: ssh starts in this one's home.
+        let home = || directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default();
+        let (mut launch, here, languages, usages) = match (found, &machine) {
+            (Some(found), _) => {
+                self.nvim_setup_now = found.use_setup;
+                let launch = match line {
+                    Some(line) => found.launch.at_line(line),
+                    None => found.launch,
+                };
+                (launch, root, found.languages, found.usages)
+            }
+            (None, termroost_core::Machine::Remote(host)) => {
+                let launch = external::launch_over_ssh(host.name(), &path, &root, line, host.is_windows());
+                (launch, home(), Vec::new(), None)
+            }
+            (None, termroost_core::Machine::Local) => return Task::none(),
+        };
         if let Some(file) = &usages {
             launch.env.push((lsp::usages::FILE_ENV.to_owned(), file.display().to_string()));
         }
-        // A remote session's folder isn't here: ssh starts in this one's home.
-        let here = if machine.is_remote() {
-            directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default()
-        } else {
-            root
-        };
-        match self.core.open_program_terminal(&here, launch.command, launch.env, GridSize::default()) {
-            Ok(handle) => {
-                let wanted = self.languages_wanted(&languages);
-                let kind = DocKind::Terminal { handle, name: launch.name, started: Instant::now(), languages, usages };
-                Some((kind, wanted))
-            }
-            Err(e) => {
-                self.error = Some(format!("Could not start {}: {e}", launch.name));
-                None
-            }
+        let handle = self.core.open_program_terminal(&here, launch.command, launch.env, GridSize::default());
+        let wanted = self.languages_wanted(&languages);
+        if let Some(doc) = self.doc_mut(id) {
+            doc.kind = DocKind::Terminal { handle, name: launch.name, languages, usages };
         }
+        // Saved as open in one from now on.
+        self.open_files_dirty = true;
+        // A file an agent asked for leaves the keyboard where the user has it.
+        let focus = if self.agent_asked_for(id) { Task::none() } else { self.focus_shown(id) };
+        Task::batch([focus, wanted])
     }
 
     /// Reads an open file again, to show what is on disk now.
@@ -1137,7 +1193,7 @@ impl App {
             let Some(i) = files.open.iter().position(|d| d.id == id) else { continue };
             let doc = files.open.remove(i);
             if files.shown == Some(id) {
-                files.shown = match before.filter(|_| matches!(doc.kind, DocKind::Loading)) {
+                files.shown = match before.filter(|_| doc.is_unopened()) {
                     Some(before) => before.filter(|shown| files.open.iter().any(|d| d.id == *shown)),
                     None => files.open.get(i).or_else(|| files.open.last()).map(|d| d.id),
                 };
@@ -1165,6 +1221,8 @@ impl App {
         for id in ids {
             let Some((tab, doc)) = self.doc(id) else { continue };
             match &doc.kind {
+                // Nothing to quit yet.
+                DocKind::Terminal { handle, .. } if handle.starting_since().is_some() => {}
                 DocKind::Terminal { handle, name, .. } if handle.exit_status().is_none() => {
                     // Its own `:qa`, so changes not saved in it keep it open
                     // (it says why); the file closes when it ends. Other
@@ -1299,6 +1357,8 @@ impl App {
                 }
                 self.focus_active()
             }
+            EditorMsg::EditorFound(id, found) => self.editor_found(id, found),
+            EditorMsg::ServersFound(id, found) => self.lsp_found(id, &found),
             EditorMsg::Loaded(id, Ok(FileText { decoded, stamp })) => {
                 let version = self.next_version();
                 if let Some(doc) = self.doc_mut(id) {
@@ -1610,7 +1670,7 @@ impl App {
             EditorMsg::Theme(theme) => {
                 self.prefs.code_theme = theme;
                 self.mark_prefs();
-                self.sync_nvim_colors();
+                self.sync_nvim_setup();
                 Task::none()
             }
             EditorMsg::Server(incoming) => self.lsp_incoming(incoming),
@@ -1757,6 +1817,79 @@ pub(crate) mod tests {
         App::new(core, None).0
     }
 
+    /// A terminal editor that says which file it was given, and stays.
+    #[cfg(unix)]
+    fn app_with_a_saying_editor(dir: &Path, root: &Path) -> App {
+        let mut app = app_with_a_project(dir, root);
+        app.prefs.file_editor = FileEditor::Terminal;
+        app.prefs.editor_command = "sh -c \"echo given $0; exec cat\"".into();
+        app
+    }
+
+    /// What the terminal editor shown says it was given.
+    #[cfg(unix)]
+    fn given(app: &App) -> String {
+        let pane = app.shown_editor_pane().expect("a terminal editor is shown");
+        let until = Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let text = app.handle_of(pane).unwrap().with_content(|c| c.text());
+            if let Some(line) = text.lines().find_map(|l| l.trim().strip_prefix("given ")) {
+                return line.to_owned();
+            }
+            assert!(Instant::now() < until, "nothing said:\n{text}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_renamed_or_left_behind_while_its_editor_is_looked_for_opens_as_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let mut app = app_with_a_saying_editor(dir.path(), &root);
+
+        let finding = app.open_file(root.join("a.txt"));
+        let _ = app.follow_moved_docs(&root.join("a.txt"), &root.join("b.txt"));
+        crate::run_task(&mut app, finding);
+        assert_eq!(given(&app), "b.txt");
+
+        // The file isn't in the folder the session is in by then.
+        let finding = app.open_file(root.join("c.txt"));
+        let tab = app.active_tab_id().unwrap();
+        app.dispatch(Command::RelocateTab { tab, working_dir: elsewhere }).unwrap();
+        crate::run_task(&mut app, finding);
+        assert_eq!(given(&app), root.join("c.txt").display().to_string());
+        assert!(app.finding_editors.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_asked_for_twice_gets_one_terminal_editor_and_is_saved_as_open_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_with_a_saying_editor(dir.path(), dir.path());
+        let drawing = dir.path().join("drawing.svg");
+        std::fs::write(&drawing, r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"/>"#).unwrap();
+        let reading = app.open_file(drawing);
+        crate::run_task(&mut app, reading);
+        let id = app.shown_doc().unwrap().id;
+        assert!(matches!(app.shown_doc().unwrap().kind, DocKind::Picture(_)));
+
+        let first = app.update(Message::Editor(EditorMsg::AsText(id)));
+        let second = app.update(Message::Editor(EditorMsg::AsText(id)));
+        // Saved in between: as it will be.
+        assert!(app.take_open_files_value().unwrap().contains(r#""terminal":true"#));
+        crate::run_task(&mut app, first);
+        let pane = app.shown_editor_pane().unwrap();
+        crate::run_task(&mut app, second);
+        assert_eq!(app.shown_editor_pane(), Some(pane), "the same one");
+        let other = app.core.open_scratch_terminal(dir.path(), None).pane();
+        assert_eq!(other.0, pane.0 - 1, "no terminal was made in between");
+        assert!(app.take_open_files_value().unwrap().contains(r#""terminal":true"#));
+    }
+
     #[test]
     fn a_chosen_theme_colors_the_editor_and_the_diffs_of_its_tone() {
         use super::code_theme::CodeTheme;
@@ -1811,7 +1944,7 @@ pub(crate) mod tests {
         let mut app = app_with_a_project(dir.path(), dir.path());
         // None chosen: the terminal's page, under the code colors for its tone.
         let terminal = app.terminal_theme().terminal;
-        let colors = app.nvim_colors();
+        let colors = app.nvim_colors()();
         assert!(!colors.page && colors.plugin.is_none());
         assert_eq!(
             (colors.background, colors.foreground),
@@ -1820,14 +1953,14 @@ pub(crate) mod tests {
         assert_eq!(colors.name, CodeTheme::default_for(colors.dark).name());
 
         let _ = app.update(Message::Editor(EditorMsg::Theme(Some(CodeTheme::SolarizedLight))));
-        let colors = app.nvim_colors();
+        let colors = app.nvim_colors()();
         assert_eq!(colors, CodeTheme::SolarizedLight.for_neovim(None));
         assert!(colors.page && !colors.dark);
 
         // A colorscheme no plugin has is none, and the editor's colors stay.
         let _ = app.update(Message::NvimTheme(Some("no-such-colorscheme".into())));
         assert_eq!(app.prefs.nvim_theme.as_deref(), Some("no-such-colorscheme"));
-        assert_eq!(app.nvim_colors(), CodeTheme::SolarizedLight.for_neovim(None));
+        assert_eq!(app.nvim_colors()(), CodeTheme::SolarizedLight.for_neovim(None));
         let _ = app.update(Message::NvimTheme(None));
         assert_eq!(app.prefs.nvim_theme, None);
     }
@@ -1837,6 +1970,8 @@ pub(crate) mod tests {
         let _ = app.open_file(path.to_path_buf());
         let id = app.session_files().unwrap().shown.unwrap();
         let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&termroost_core::Machine::Local, path))));
+        let servers = app.lsp.hub.look_up()(path);
+        let _ = app.update(Message::Editor(EditorMsg::ServersFound(id, Box::new(servers))));
         id
     }
 

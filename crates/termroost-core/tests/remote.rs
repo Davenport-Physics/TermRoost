@@ -281,7 +281,7 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
     type_line(&core, pane, &say_if_on_path(&installs.display().to_string(), "install-folder-there"));
     wait_for_text(&mut core, pane, "install-folder-there");
     assert_eq!(
-        core.agent_install_command(pane, AgentKind::Claude).is_some(),
+        core.agent_install_check(pane, AgentKind::Claude)().is_some(),
         !has_program(&directories_home().join(installs), "claude") && !on_path("claude")
     );
 

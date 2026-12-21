@@ -1,7 +1,7 @@
 //! One terminal: an alacritty `Term`, its PTY and the PTY reader thread.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -34,11 +34,16 @@ use crate::session::render::{RenderContent, SharedPalette};
 use crate::session::shell::ShellCommand;
 use crate::session::snapshot;
 use crate::session::tap::TapPty;
+use crate::start::UnderWay;
 use alacritty_terminal::vte::ansi::Processor;
 use std::time::{Duration, Instant};
 
 /// How long a remote terminal's helper gets to answer once found.
 const REMOTE_ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long a program that just started has before a line is typed into it.
+const TYPED_AFTER: Duration = Duration::from_millis(400);
+/// How long a program gets to end that was closed before it was there.
+const DROPPED_ENDS_WITHIN: Duration = Duration::from_secs(5);
 /// How long after a shell says that it asks for a key it surely hides what is
 /// typed (it says so first).
 const KEY_HIDDEN_AFTER: Duration = Duration::from_millis(150);
@@ -115,8 +120,50 @@ pub(crate) struct SpawnSpec {
 /// Sees what the program prints, as it comes (see [`TerminalHandle::set_output_hook`]).
 pub(crate) type OutputHook = Box<dyn FnMut(&[u8]) + Send>;
 
+/// What waits for a program that is being started (see [`TerminalHandle::start`]).
+struct Waiting {
+    /// The run it will be.
+    run: u64,
+    since: Instant,
+    /// Sent meanwhile, but for what the user types (see [`Opening`]).
+    input: Vec<u8>,
+    /// Set when the program is ended before it runs (see [`Start::is_ended`]).
+    ended: Arc<AtomicBool>,
+}
+
+/// Finds the line that resumes what ran in a terminal before. Waits for the disk.
+pub(crate) type Resumer = Box<dyn Fn(&Resume) -> Option<String> + Send>;
+
+/// How a program is started (see [`TerminalHandle::start`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StartAs {
+    /// Its shell will be told to ask for an API key: what the user types
+    /// waits for that.
+    pub asks_key: bool,
+    /// What ran before, to be resumed by the line typed first.
+    pub resume: Option<Resume>,
+    /// A helper may have kept a program running, which is shown instead.
+    pub reattaches: bool,
+}
+
+/// What a program gets first: the line typed for it (that resumes an agent,
+/// say), then what the user typed since it was asked for. Typed the other
+/// way round, what is meant for the agent would be run by the shell.
+struct Opening {
+    /// The run of the terminal it is for.
+    run: u64,
+    /// Since when what the user types waits; `None` once all of it was sent.
+    since: Option<Instant>,
+    how: StartAs,
+    /// The line to type, in place of one that resumes what ran before.
+    line: Option<String>,
+    typed: Vec<u8>,
+}
+
 /// Where a running program's input goes.
 enum Link {
+    /// The program is being started.
+    Starting(Waiting),
     /// A PTY of this process, read by alacritty's event loop.
     Local(EventLoopSender),
     /// A helper process that owns the PTY (see [`crate::host`]).
@@ -124,8 +171,9 @@ enum Link {
 }
 
 impl Link {
-    fn input(&self, bytes: Cow<'static, [u8]>) {
+    fn input(&mut self, bytes: Cow<'static, [u8]>) {
         match self {
+            Link::Starting(w) => w.input.extend_from_slice(&bytes),
             Link::Local(s) => {
                 let _ = s.send(Msg::Input(bytes));
             }
@@ -135,6 +183,8 @@ impl Link {
 
     fn resize(&self, size: GridSize) {
         match self {
+            // It gets the size there is once it runs.
+            Link::Starting(_) => {}
             Link::Local(s) => {
                 let _ = s.send(Msg::Resize(size.window_size()));
             }
@@ -145,6 +195,8 @@ impl Link {
     /// Ends the program.
     fn end(&self) {
         match self {
+            // What starts it sees that it isn't wanted any more.
+            Link::Starting(w) => w.ended.store(true, Ordering::Release),
             Link::Local(s) => {
                 let _ = s.send(Msg::Shutdown);
             }
@@ -155,6 +207,7 @@ impl Link {
     /// Leaves the program: a helper's runs on, one of this process ends.
     fn detach(&self) {
         match self {
+            Link::Starting(_) => {}
             Link::Local(s) => {
                 let _ = s.send(Msg::Shutdown);
             }
@@ -164,7 +217,7 @@ impl Link {
 }
 
 /// How a terminal gets to the helper that runs its program (see
-/// [`TerminalHandle::attach_host`]).
+/// [`Start::attach_host`]).
 pub(crate) struct HostPlan {
     /// The helper that runs it, if one should: its connection file and what
     /// that holds.
@@ -175,7 +228,7 @@ pub(crate) struct HostPlan {
     pub start: Option<NewHost>,
 }
 
-/// How a terminal of a remote host is shown (see [`TerminalHandle::attach_remote`]).
+/// How a terminal of a remote host is shown (see [`Start::attach_remote`]).
 pub(crate) struct RemotePlan {
     pub host: RemoteHost,
     pub open: OpenTerminal,
@@ -190,10 +243,20 @@ pub(crate) struct NewHost {
     pub spec: Spec,
     /// The helper's working directory.
     pub cwd: PathBuf,
-    /// Typed into the program once it runs (a restored agent's resume command).
-    pub then_type: Option<String>,
-    /// That line asks for an API key (see [`TerminalHandle::expect_key_question`]).
-    pub asks_key: bool,
+    /// Finds what to type into the program once it runs (a restored agent's
+    /// resume command).
+    pub resume: Option<Resumer>,
+}
+
+/// Work of a terminal for its own thread (see [`TerminalHandle::later`]).
+type Job = Box<dyn FnOnce(&TerminalHandle) + Send>;
+
+/// Work of one terminal that waits for the disk (see [`TerminalHandle::later`]).
+#[derive(Default)]
+struct Later {
+    jobs: VecDeque<Job>,
+    /// A thread does them.
+    running: bool,
 }
 
 /// State shared between the handle, the term's event proxy and the PTY thread.
@@ -211,6 +274,9 @@ pub(crate) struct Shared {
     render_pending: AtomicBool,
     /// Content changed since the last scrollback save.
     pub(crate) save_dirty: AtomicBool,
+    /// What was saved of it is still being read (see [`TerminalHandle::restore`]).
+    restoring: AtomicBool,
+    later: Mutex<Later>,
     /// The user typed into this terminal (keys, text or a paste) since it was
     /// created. Until then its content is no more than what the shell printed
     /// by itself, which isn't worth saving.
@@ -220,7 +286,7 @@ pub(crate) struct Shared {
     run_counter: AtomicU64,
     /// When the user last pressed Enter (newest last), to match Codex hook
     /// reports to the terminal that submitted the prompt.
-    submits: Mutex<std::collections::VecDeque<std::time::SystemTime>>,
+    submits: Mutex<VecDeque<std::time::SystemTime>>,
     /// Process id of the shell, 0 when none is running.
     shell_pid: std::sync::atomic::AtomicU32,
     title: Mutex<Option<String>>,
@@ -252,7 +318,17 @@ pub(crate) struct Shared {
     /// Called on the PTY thread: it must not take the term lock.
     output_hook: Mutex<Option<OutputHook>>,
     /// Holds back what the user types until the shell asks for an API key.
+    /// Locked before `opening`, never after.
     key_question: Mutex<KeyQuestion>,
+    /// Holds back what the user types until the program got its first line.
+    /// Locked before the link, never after.
+    opening: Mutex<Opening>,
+    /// When the program that runs, or ran last, was there.
+    ran: Mutex<Option<Instant>>,
+    /// How often the user typed or pasted into this terminal.
+    inputs: AtomicU64,
+    /// Why the last program could not be started.
+    start_error: Mutex<Option<String>>,
 }
 
 impl Shared {
@@ -300,7 +376,7 @@ impl Shared {
             Signal::StatusQuery => {
                 // OSC 7501 capability response so agents like Antigravity (`agy`)
                 // know this terminal reads their status sequences.
-                self.write(Cow::Borrowed(crate::session::osc::STATUS_QUERY_REPLY));
+                self.reply(Cow::Borrowed(crate::session::osc::STATUS_QUERY_REPLY));
             }
             Signal::UserVar { name, value } => match name.as_str() {
                 crate::lsp::usages::USER_VAR => self.send(Event::UsagesListed(self.pane)),
@@ -388,8 +464,12 @@ impl Shared {
     }
 
     fn wake(&self) {
-        self.bump();
         self.save_dirty.store(true, Ordering::Relaxed);
+        self.redraw();
+    }
+
+    fn redraw(&self) {
+        self.bump();
         if !self.render_pending.swap(true, Ordering::AcqRel) {
             self.send(Event::TerminalDirty(self.pane));
         }
@@ -399,9 +479,27 @@ impl Shared {
         if bytes.is_empty() {
             return;
         }
-        if let Some(link) = self.link.lock().unwrap().as_ref() {
+        if let Some(link) = self.link.lock().unwrap().as_mut() {
             link.input(bytes);
         }
+    }
+
+    /// Answers what the program asked the terminal: nothing to a program that
+    /// is only being started, which asked nothing yet.
+    fn reply(&self, bytes: Cow<'static, [u8]>) {
+        match self.link.lock().unwrap().as_mut() {
+            None | Some(Link::Starting(_)) => {}
+            Some(link) => link.input(bytes),
+        }
+    }
+
+    /// Forgets what is known of the program that ran, as another starts.
+    fn forget_program(&self) {
+        self.elsewhere.store(false, Ordering::Release);
+        self.track(Tracker::reset);
+        self.set_programs(Vec::new());
+        // The new shell reports its directory afresh.
+        *self.cwd.lock().unwrap() = None;
     }
 
     fn is_run(&self, run: u64) -> bool {
@@ -427,14 +525,18 @@ impl Shared {
     fn mark_exited(&self, run: Option<u64>, code: Option<i32>) {
         {
             let mut proc = self.proc.lock().unwrap();
+            // Locked together, so a start in between keeps its link.
+            let mut link = self.link.lock().unwrap();
             match (*proc, run) {
                 (ProcState::Running(cur), Some(r)) if cur == r => {}
+                // That was the one before it: this one hasn't started.
+                (ProcState::Running(_), None) if matches!(*link, Some(Link::Starting(_))) => return,
                 (ProcState::Running(_), None) => {}
                 _ => return,
             }
             *proc = ProcState::Exited(code);
+            *link = None;
         }
-        *self.link.lock().unwrap() = None;
         self.elsewhere.store(false, Ordering::Release);
         self.shell_pid.store(0, Ordering::Release);
         tracing::info!(pane = %self.pane, ?code, "process exited");
@@ -474,15 +576,15 @@ impl EventListener for Proxy {
                 let alert = s.tracker.lock().unwrap().bell();
                 s.alert(alert);
             }
-            AEvent::PtyWrite(text) => s.write(Cow::Owned(text.into_bytes())),
+            AEvent::PtyWrite(text) => s.reply(Cow::Owned(text.into_bytes())),
             AEvent::ClipboardStore(_, text) => s.send(Event::ClipboardStore(text)),
             AEvent::ColorRequest(index, fmt) => {
                 let c = s.palette.read().unwrap().get(index);
-                s.write(Cow::Owned(fmt(ARgb { r: c.r, g: c.g, b: c.b }).into_bytes()));
+                s.reply(Cow::Owned(fmt(ARgb { r: c.r, g: c.g, b: c.b }).into_bytes()));
             }
             AEvent::TextAreaSizeRequest(fmt) => {
                 let size = *s.size.lock().unwrap();
-                s.write(Cow::Owned(fmt(size.window_size()).into_bytes()));
+                s.reply(Cow::Owned(fmt(size.window_size()).into_bytes()));
             }
             AEvent::ChildExit(status) => s.mark_exited(self.run, status.code()),
             AEvent::Exit => s.mark_exited(None, None),
@@ -549,12 +651,14 @@ impl TerminalHandle {
             elsewhere: AtomicBool::new(false),
             render_pending: AtomicBool::new(false),
             save_dirty: AtomicBool::new(false),
+            restoring: AtomicBool::new(false),
+            later: Mutex::new(Later::default()),
             typed: AtomicBool::new(false),
             generation: AtomicU64::new(1),
             proc: Mutex::new(ProcState::NotStarted),
             run_counter: AtomicU64::new(0),
             shell_pid: std::sync::atomic::AtomicU32::new(0),
-            submits: Mutex::new(std::collections::VecDeque::new()),
+            submits: Mutex::new(VecDeque::new()),
             title: Mutex::new(None),
             size: Mutex::new(size),
             palette,
@@ -569,6 +673,16 @@ impl TerminalHandle {
             resume: Mutex::new(Resume::default()),
             output_hook: Mutex::new(None),
             key_question: Mutex::new(KeyQuestion::default()),
+            opening: Mutex::new(Opening {
+                run: 0,
+                since: None,
+                how: StartAs::default(),
+                line: None,
+                typed: Vec::new(),
+            }),
+            ran: Mutex::new(None),
+            inputs: AtomicU64::new(0),
+            start_error: Mutex::new(None),
         });
         let config = term::Config { scrolling_history: scrollback_lines, ..Default::default() };
         let term = Term::new(config, &size, Proxy { shared: shared.clone(), run: None });
@@ -596,68 +710,213 @@ impl TerminalHandle {
         self.0.shared.wake();
     }
 
-    /// Starts (or restarts) the shell process.
-    pub(crate) fn spawn(&self, spec: &SpawnSpec) -> std::io::Result<()> {
+    /// Does `job` on a thread of the terminal's own, after those asked for
+    /// before: for what waits for the disk, which the front end can't.
+    pub(crate) fn later(&self, job: impl FnOnce(&TerminalHandle) + Send + 'static) {
         let shared = &self.0.shared;
-        if let Some(old) = shared.link.lock().unwrap().take() {
+        {
+            let mut later = shared.later.lock().unwrap();
+            later.jobs.push_back(Box::new(job));
+            if std::mem::replace(&mut later.running, true) {
+                return;
+            }
+        }
+        let handle = self.clone();
+        let spawned =
+            std::thread::Builder::new().name(format!("terminal-{}", shared.pane)).spawn(move || handle.do_jobs());
+        if let Err(e) = spawned {
+            tracing::error!(pane = %shared.pane, error = %e, "no thread for a terminal; the window waits for it");
+            self.do_jobs();
+        }
+    }
+
+    fn do_jobs(&self) {
+        loop {
+            let mut later = self.0.shared.later.lock().unwrap();
+            let Some(job) = later.jobs.pop_front() else {
+                later.running = false;
+                return;
+            };
+            drop(later);
+            job(self);
+        }
+    }
+
+    /// Shows what was saved of the terminal, once `read` has read it. Until
+    /// then nothing of the terminal is saved: that would take its place.
+    pub(crate) fn restore(&self, read: impl FnOnce() -> Option<Vec<u8>> + Send + 'static) {
+        self.0.shared.restoring.store(true, Ordering::Release);
+        self.later(move |terminal| {
+            if let Some(data) = read() {
+                terminal.replay(&data);
+            }
+            terminal.0.shared.restoring.store(false, Ordering::Release);
+            terminal.0.shared.redraw();
+        });
+    }
+
+    /// What was saved of the terminal is still being read.
+    pub(crate) fn is_restoring(&self) -> bool {
+        self.0.shared.restoring.load(Ordering::Acquire)
+    }
+
+    /// Has `job` start a program in place of what runs here, on the
+    /// terminal's own thread (see [`Self::later`]): finding its folder, what
+    /// to resume and the program itself waits for the disk. The terminal
+    /// counts as running from now on, and what is typed waits for the
+    /// program. Returns which run of the terminal it is.
+    pub(crate) fn start(&self, how: StartAs, job: impl FnOnce(&Start) + Send + 'static) -> u64 {
+        let start = self.begin(how);
+        let run = start.run;
+        self.later(move |_| job(&start));
+        run
+    }
+
+    /// The terminal waits for a program from now on, and what ran in it ends.
+    fn begin(&self, how: StartAs) -> Start {
+        let shared = &self.0.shared;
+        let run = shared.run_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let ended = Arc::new(AtomicBool::new(false));
+        let since = Instant::now();
+        // Before the link, so the line of the one before can't go to this one.
+        let asks_key = how.asks_key;
+        *shared.opening.lock().unwrap() = Opening { run, since: Some(since), how, line: None, typed: Vec::new() };
+        *shared.start_error.lock().unwrap() = None;
+        let waiting = Waiting { run, since, input: Vec::new(), ended: ended.clone() };
+        let old = {
+            let mut proc = shared.proc.lock().unwrap();
+            let mut link = shared.link.lock().unwrap();
+            *proc = ProcState::Running(run);
+            shared.shell_pid.store(0, Ordering::Release);
+            link.replace(Link::Starting(waiting))
+        };
+        if let Some(old) = old {
             old.end();
         }
-        shared.elsewhere.store(false, Ordering::Release);
-        // On Windows the command line is built by joining the program and the
-        // arguments: quote a program path with spaces (`C:\Program Files\…`),
-        // and arguments too (their quotes were removed when splitting).
-        #[cfg(windows)]
-        let program = quote_program(&spec.shell.program);
-        #[cfg(not(windows))]
-        let program = spec.shell.program.clone();
-        #[allow(clippy::needless_update)]
-        let options = tty::Options {
-            shell: Some(tty::Shell::new(program, spec.shell.args.clone())),
-            working_directory: Some(spec.cwd.clone()),
-            drain_on_exit: true,
-            env: spec.env.clone(),
-            #[cfg(windows)]
-            escape_args: !spec.raw_args,
-            ..Default::default()
-        };
-        let size = *shared.size.lock().unwrap();
-        // The new shell reports its directory afresh.
-        *shared.cwd.lock().unwrap() = None;
-        shared.key_question.lock().unwrap().start(false);
-        if cfg!(windows) {
-            self.make_room_for_conpty();
+        shared.forget_program();
+        shared.key_question.lock().unwrap().start(asks_key);
+        shared.bump();
+        Start { terminal: self.clone(), run, ended }
+    }
+
+    /// Since when a program is being started, while one is.
+    pub fn starting_since(&self) -> Option<Instant> {
+        match self.0.shared.link.lock().unwrap().as_ref() {
+            Some(Link::Starting(w)) => Some(w.since),
+            _ => None,
         }
-        // At once: on Windows the shell gets a job of its own (see `TapPty`).
-        let pty = TapPty::new(tty::new(&options, size.window_size(), shared.pane.0 as u64)?, shared.clone());
-        shared.shell_pid.store(pty.shell_pid(), Ordering::Release);
-        shared.track(Tracker::reset);
-        shared.set_programs(Vec::new());
-        let run = shared.run_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        let proxy = Proxy { shared: shared.clone(), run: Some(run) };
-        let event_loop = EventLoop::new(self.0.term.clone(), proxy, pty, true, false)?;
-        *shared.link.lock().unwrap() = Some(Link::Local(event_loop.channel()));
-        *shared.proc.lock().unwrap() = ProcState::Running(run);
-        let _ = event_loop.spawn();
-        shared.wake();
-        Ok(())
     }
 
-    /// Shows the program a helper process runs, starting the helper if
-    /// needed, in place of what ran here (which ends). Connects on a thread
-    /// of its own; what is typed meanwhile waits for the connection.
-    pub(crate) fn attach_host(&self, plan: HostPlan) {
-        // Before it connects, and what is typed meanwhile goes there.
-        let asks = plan.start.as_ref().is_some_and(|new| new.asks_key);
-        self.0.shared.key_question.lock().unwrap().start(asks);
-        self.attach_with(move |session, run, link, queue| run_host_link(session, run, plan, link, queue));
+    /// Since when what the user types waits for the program that was asked
+    /// for, while it does.
+    pub fn waiting_since(&self) -> Option<Instant> {
+        self.0.shared.opening.lock().unwrap().since.filter(|_| self.is_running())
     }
 
-    /// Shows a terminal of a remote host, which runs there under a helper
-    /// of its own (see [`crate::remote`]), in place of what ran here. Its
-    /// thread connects, and connects again whenever the connection breaks.
-    pub(crate) fn attach_remote(&self, plan: RemotePlan) {
-        let _ = self.0.shared.remote.set(plan.host.clone());
-        self.attach_with(move |session, run, link, queue| run_remote_link(session, run, plan, link, queue));
+    /// A program is being started, and starting another instead would lose
+    /// nothing: it resumes nothing, shows nothing a helper kept running, and
+    /// nothing was typed for it.
+    pub(crate) fn starts_blank(&self) -> bool {
+        let opening = self.0.shared.opening.lock().unwrap();
+        let nothing = opening.line.is_none() && opening.typed.is_empty();
+        let blank = nothing && opening.how.resume.is_none() && !opening.how.reattaches;
+        drop(opening);
+        blank && self.starting_since().is_some()
+    }
+
+    /// Whether a program that a helper kept running may be about to show,
+    /// for which nothing should be typed.
+    pub(crate) fn may_reattach(&self) -> bool {
+        let opening = self.0.shared.opening.lock().unwrap();
+        opening.since.is_some() && opening.how.reattaches
+    }
+
+    /// The program of run `run` is there: it gets the line typed for it, if
+    /// any, after a moment, and then what the user typed meanwhile. `resume`
+    /// finds the line when none was asked for.
+    fn settle(&self, run: u64, resume: Option<Resumer>) {
+        let shared = &self.0.shared;
+        *shared.ran.lock().unwrap() = Some(Instant::now());
+        let waits = {
+            let opening = shared.opening.lock().unwrap();
+            opening.run == run && (opening.line.is_some() || resume.is_some())
+        };
+        if !waits {
+            return self.open(run, None);
+        }
+        let handle = self.clone();
+        std::thread::spawn(move || {
+            let opening = || handle.0.shared.opening.lock().unwrap();
+            let had_a_moment = Instant::now() + TYPED_AFTER;
+            loop {
+                let (from, asked) = {
+                    let opening = opening();
+                    (opening.how.resume.clone(), opening.line.is_some())
+                };
+                let find = resume.as_ref().filter(|_| !asked);
+                let line = find.zip(from.as_ref()).and_then(|(find, from)| find(from));
+                std::thread::sleep(had_a_moment.saturating_duration_since(Instant::now()));
+                // The user may have said meanwhile not to resume it.
+                if opening().how.resume == from {
+                    return handle.open(run, line);
+                }
+            }
+        });
+    }
+
+    /// Changes what a program that is only being started resumes; nothing
+    /// for one that got its first line.
+    pub(crate) fn change_resume(&self, resume: Option<Resume>) {
+        let mut opening = self.0.shared.opening.lock().unwrap();
+        if opening.since.is_some() && opening.how.resume.is_some() {
+            opening.how.resume = resume;
+        }
+    }
+
+    /// Types `line`, or the one asked for meanwhile, and what the user typed.
+    fn open(&self, run: u64, line: Option<String>) {
+        let shared = &self.0.shared;
+        let (asked, asks) = {
+            let mut opening = shared.opening.lock().unwrap();
+            if opening.run != run || opening.since.is_none() || self.run_id() != Some(run) {
+                return;
+            }
+            let other = opening.line.take();
+            // Only an agent with a key is started by a line that asks for it.
+            let agent = opening.how.resume.as_ref().and_then(|r| r.agent.as_ref());
+            let may_ask = other.is_some() || agent.is_some_and(|a| a.asks_key);
+            let line = other.or(line);
+            if let Some(line) = &line {
+                tracing::debug!(pane = %shared.pane, "typing the first line");
+                shared.write(Cow::Owned(format!("{line}\r").into_bytes()));
+            }
+            shared.write(Cow::Owned(std::mem::take(&mut opening.typed)));
+            opening.since = None;
+            (line.is_some() && may_ask, opening.how.asks_key)
+        };
+        // Without one the shell may still be told to ask later on (see
+        // `expect_key_question`).
+        if asked || asks {
+            shared.key_question.lock().unwrap().line_typed(asked);
+        }
+        shared.redraw();
+    }
+
+    /// Changes with everything the user types here, and whenever another
+    /// program is started: compared, it tells whether the terminal was used.
+    pub fn uses(&self) -> (u64, u64) {
+        let shared = &self.0.shared;
+        (shared.inputs.load(Ordering::Relaxed), shared.run_counter.load(Ordering::Acquire))
+    }
+
+    /// When the program that runs, or ran last, was there.
+    pub fn ran_at(&self) -> Option<Instant> {
+        *self.0.shared.ran.lock().unwrap()
+    }
+
+    /// Why the last program asked for could not be started, if it couldn't.
+    pub fn start_error(&self) -> Option<String> {
+        self.0.shared.start_error.lock().unwrap().clone()
     }
 
     /// The host of a remote terminal.
@@ -671,6 +930,12 @@ impl TerminalHandle {
         self.0.shared.key_question.lock().unwrap().start(true);
     }
 
+    /// The shell won't ask for an API key after all. What was typed for that
+    /// is dropped: a shell would show it.
+    pub(crate) fn expect_no_key_question(&self) {
+        self.0.shared.key_question.lock().unwrap().start(false);
+    }
+
     /// Whether the shell asks for an API key, or is about to.
     pub(crate) fn asks_for_key(&self) -> bool {
         self.0.shared.key_question.lock().unwrap().is_open()
@@ -681,7 +946,7 @@ impl TerminalHandle {
         self.0.shared.key_question.lock().unwrap().is_running()
     }
 
-    /// Marks this as a terminal of `host` before it is shown (see [`Self::attach_remote`]).
+    /// Marks this as a terminal of `host` before it is shown (see [`Start::attach_remote`]).
     pub(crate) fn set_remote(&self, host: RemoteHost) {
         let _ = self.0.shared.remote.set(host);
     }
@@ -689,32 +954,6 @@ impl TerminalHandle {
     /// What a remote terminal types if it has to start anew, see [`Shared::resume`].
     pub(crate) fn set_resume(&self, resume: Resume) {
         *self.0.shared.resume.lock().unwrap() = resume;
-    }
-
-    /// Runs `connect` on a thread of its own as the terminal's link to a helper.
-    fn attach_with(&self, connect: impl FnOnce(&Arc<Session>, u64, &HostLink, LinkQueue) + Send + 'static) {
-        let shared = &self.0.shared;
-        if let Some(old) = shared.link.lock().unwrap().take() {
-            old.detach();
-        }
-        let (link, queue) = HostLink::new();
-        let run = shared.run_counter.fetch_add(1, Ordering::AcqRel) + 1;
-        shared.elsewhere.store(false, Ordering::Release);
-        shared.shell_pid.store(0, Ordering::Release);
-        shared.track(Tracker::reset);
-        shared.set_programs(Vec::new());
-        *shared.cwd.lock().unwrap() = None;
-        *shared.link.lock().unwrap() = Some(Link::Hosted(link.clone()));
-        *shared.proc.lock().unwrap() = ProcState::Running(run);
-        let session = self.0.clone();
-        let spawned = std::thread::Builder::new()
-            .name(format!("host-link-{}", shared.pane))
-            .spawn(move || connect(&session, run, &link, queue));
-        if let Err(e) = spawned {
-            tracing::error!(pane = %shared.pane, error = %e, "could not connect to the terminal's helper");
-            shared.mark_exited(Some(run), None);
-        }
-        shared.wake();
     }
 
     /// The program runs under a helper that shows it elsewhere (see
@@ -753,10 +992,15 @@ impl TerminalHandle {
 
     /// Stops the shell process (the content is kept), a helper's too.
     pub(crate) fn shutdown(&self) {
-        self.0.shared.shell_pid.store(0, Ordering::Release);
-        if let Some(link) = self.0.shared.link.lock().unwrap().take() {
+        if let Some(link) = self.take_link() {
             link.end();
         }
+    }
+
+    fn take_link(&self) -> Option<Link> {
+        let mut link = self.0.shared.link.lock().unwrap();
+        self.0.shared.shell_pid.store(0, Ordering::Release);
+        link.take()
     }
 
     /// Ends the program now, its processes with it (on Windows its job's),
@@ -803,8 +1047,7 @@ impl TerminalHandle {
     /// Lets go of the shell process: one a helper runs keeps running, one of
     /// this process stops.
     pub(crate) fn detach(&self) {
-        self.0.shared.shell_pid.store(0, Ordering::Release);
-        if let Some(link) = self.0.shared.link.lock().unwrap().take() {
+        if let Some(link) = self.take_link() {
             link.detach();
         }
     }
@@ -921,26 +1164,66 @@ impl TerminalHandle {
         self.0.shared.write(Cow::Owned(bytes.into()));
     }
 
-    /// Sends what the user typed, now or once the shell asks for a key.
+    /// Sends what the user typed: now, once the program got its first line,
+    /// or once the shell asks for a key.
     fn write_typed(&self, bytes: Vec<u8>) {
         let mut question = self.0.shared.key_question.lock().unwrap();
-        self.write(question.typed(bytes, Instant::now()));
+        let bytes = question.typed(bytes, Instant::now());
+        let mut opening = self.0.shared.opening.lock().unwrap();
+        if opening.since.is_some() {
+            opening.typed.extend(bytes);
+        } else {
+            self.write(bytes);
+        }
     }
 
-    /// Types `line` into a program that just started, once it had a moment,
-    /// unless another was started by then.
+    /// Types `line` into a program that just started, or is being started,
+    /// once it had a moment, unless another was started by then. In place of
+    /// what would resume what ran before, if that wasn't typed yet.
     pub(crate) fn type_soon(&self, line: String) {
-        let (handle, run) = (self.clone(), self.run_id());
+        if let Some(run) = self.run_id() {
+            self.type_soon_into(run, line);
+        }
+    }
+
+    /// [`Self::type_soon`] into this run of the terminal, not one that took
+    /// its place.
+    pub(crate) fn type_soon_into(&self, run: u64, line: String) {
+        if self.type_first(run, &line) {
+            return;
+        }
+        let handle = self.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(400));
-            if handle.run_id() == run {
+            std::thread::sleep(TYPED_AFTER);
+            if handle.run_id() == Some(run) {
                 handle.write(format!("{line}\r"));
+                handle.0.shared.key_question.lock().unwrap().line_typed(true);
             }
         });
     }
 
+    /// Types `line` now, or as the first thing a program gets that is only
+    /// being started.
+    pub(crate) fn type_line(&self, line: &str) {
+        if !self.run_id().is_some_and(|run| self.type_first(run, line)) {
+            self.write(format!("{line}\r"));
+        }
+    }
+
+    /// Makes `line` the first that run `run` gets, if it got nothing yet.
+    /// Returns whether that is so.
+    fn type_first(&self, run: u64, line: &str) -> bool {
+        let mut opening = self.0.shared.opening.lock().unwrap();
+        let waits = opening.run == run && opening.since.is_some();
+        if waits {
+            opening.line = Some(line.to_owned());
+        }
+        waits
+    }
+
     /// User input: jump back to the live output and drop the selection.
     fn on_user_input(&self) {
+        self.0.shared.inputs.fetch_add(1, Ordering::Relaxed);
         self.0.shared.typed.store(true, Ordering::Relaxed);
         let mut term = self.0.term.lock();
         // Before what is typed changes the prompt; after it, no more.
@@ -1168,6 +1451,177 @@ impl TerminalHandle {
     }
 }
 
+/// A program about to start in a terminal (see [`TerminalHandle::start`]).
+pub(crate) struct Start {
+    terminal: TerminalHandle,
+    run: u64,
+    ended: Arc<AtomicBool>,
+}
+
+impl Start {
+    pub fn terminal(&self) -> &TerminalHandle {
+        &self.terminal
+    }
+
+    fn shared(&self) -> &Arc<Shared> {
+        &self.terminal.0.shared
+    }
+
+    /// Whether it should still start: the terminal wasn't closed, and
+    /// nothing else was started in it, meanwhile.
+    pub fn is_wanted(&self) -> bool {
+        matches!(self.shared().link.lock().unwrap().as_ref(), Some(Link::Starting(w)) if w.run == self.run)
+    }
+
+    /// Whether it isn't wanted because the terminal was closed or started
+    /// anew, which ends what a helper kept running too; not when Terminal
+    /// Rooster lets go of the terminal as it quits.
+    pub fn is_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// It can't start, for the reason in `notice`.
+    pub fn fail(&self, notice: &str) {
+        if self.is_wanted() {
+            *self.shared().start_error.lock().unwrap() = Some(notice.to_owned());
+            self.terminal.print_notice(notice);
+            self.shared().mark_exited(Some(self.run), None);
+        }
+    }
+
+    /// Starts `spec` in a PTY of this process. `resume` finds the line that
+    /// resumes what ran before, which is typed first.
+    pub fn spawn(&self, spec: &SpawnSpec, resume: Option<Resumer>) -> std::io::Result<()> {
+        let shared = self.shared();
+        // Counted before it is asked for, so quitting waits for what comes of it.
+        let _counted = PtyCount::new(&shared.ptys);
+        let _starting = UnderWay::new(&spec.cwd);
+        if !self.is_wanted() {
+            return Ok(());
+        }
+        // On Windows the command line is built by joining the program and the
+        // arguments: quote a program path with spaces (`C:\Program Files\…`),
+        // and arguments too (their quotes were removed when splitting).
+        #[cfg(windows)]
+        let program = quote_program(&spec.shell.program);
+        #[cfg(not(windows))]
+        let program = spec.shell.program.clone();
+        #[allow(clippy::needless_update)]
+        let options = tty::Options {
+            shell: Some(tty::Shell::new(program, spec.shell.args.clone())),
+            working_directory: Some(spec.cwd.clone()),
+            drain_on_exit: true,
+            env: spec.env.clone(),
+            #[cfg(windows)]
+            escape_args: !spec.raw_args,
+            ..Default::default()
+        };
+        if cfg!(windows) {
+            self.terminal.make_room_for_conpty();
+        }
+        let size = *shared.size.lock().unwrap();
+        // At once: on Windows the shell gets a job of its own (see `TapPty`).
+        let pty = TapPty::new(tty::new(&options, size.window_size(), shared.pane.0 as u64)?, shared.clone());
+        let pid = pty.shell_pid();
+        let proxy = Proxy { shared: shared.clone(), run: Some(self.run) };
+        let event_loop = EventLoop::new(self.terminal.0.term.clone(), proxy, pty, true, false)?;
+        let link = Link::Local(event_loop.channel());
+        match self.hand_over(link, Some(pid), Some(size)) {
+            Ok(()) => {
+                let _ = event_loop.spawn();
+                self.terminal.settle(self.run, resume);
+                shared.wake();
+            }
+            Err(link) => {
+                // Its thread closes the PTY, and sees that the shell ends.
+                // Waited for, as its folder may be about to be deleted (see
+                // `UnderWay`).
+                link.end();
+                let _ = event_loop.spawn().join();
+                crate::detect::wait_for_exit(&[pid], DROPPED_ENDS_WITHIN);
+            }
+        }
+        Ok(())
+    }
+
+    /// Shows the program a helper process runs, starting the helper if
+    /// needed. Connects on a thread of its own; what is typed meanwhile
+    /// waits for the connection. Returns whether it was still wanted.
+    pub fn attach_host(&self, plan: HostPlan) -> bool {
+        self.attach(move |session, run, link, queue| run_host_link(session, run, plan, link, queue))
+    }
+
+    /// Shows a terminal of a remote host, which runs there under a helper
+    /// of its own (see [`crate::remote`]). Its thread connects, and connects
+    /// again whenever the connection breaks.
+    pub fn attach_remote(&self, plan: RemotePlan) {
+        self.attach(move |session, run, link, queue| run_remote_link(session, run, plan, link, queue));
+    }
+
+    /// Runs `connect` on a thread of its own as the terminal's link to a helper.
+    fn attach(&self, connect: impl FnOnce(&Arc<Session>, u64, &HostLink, LinkQueue) + Send + 'static) -> bool {
+        let shared = self.shared();
+        let (link, queue) = HostLink::new();
+        if self.hand_over(Link::Hosted(link.clone()), None, None).is_err() {
+            return false;
+        }
+        let (session, run) = (self.terminal.0.clone(), self.run);
+        let spawned = std::thread::Builder::new()
+            .name(format!("host-link-{}", shared.pane))
+            .spawn(move || connect(&session, run, &link, queue));
+        if let Err(e) = spawned {
+            tracing::error!(pane = %shared.pane, error = %e, "could not connect to the terminal's helper");
+            shared.mark_exited(Some(run), None);
+        }
+        shared.wake();
+        true
+    }
+
+    /// The program runs, with its input going to `link`, which first gets
+    /// what waited for it. `pid`: its shell's. `size`: what it started with,
+    /// if it doesn't hear of a change since. Returns the link if the program
+    /// isn't wanted any more.
+    fn hand_over(&self, mut link: Link, pid: Option<u32>, size: Option<GridSize>) -> Result<(), Link> {
+        let shared = self.shared();
+        let mut current = shared.link.lock().unwrap();
+        let waiting = match current.take() {
+            Some(Link::Starting(w)) if w.run == self.run => w,
+            other => {
+                *current = other;
+                return Err(link);
+            }
+        };
+        let now = *shared.size.lock().unwrap();
+        if size.is_some_and(|size| size != now) {
+            link.resize(now);
+        }
+        if !waiting.input.is_empty() {
+            link.input(Cow::Owned(waiting.input));
+        }
+        if let Some(pid) = pid {
+            shared.shell_pid.store(pid, Ordering::Release);
+        }
+        *current = Some(link);
+        Ok(())
+    }
+}
+
+/// Counts a PTY about to be opened among those open (see [`Shared::ptys`]).
+struct PtyCount(Arc<std::sync::atomic::AtomicUsize>);
+
+impl PtyCount {
+    fn new(ptys: &Arc<std::sync::atomic::AtomicUsize>) -> PtyCount {
+        ptys.fetch_add(1, Ordering::AcqRel);
+        PtyCount(ptys.clone())
+    }
+}
+
+impl Drop for PtyCount {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Moves what is on the screen into the history (see
 /// [`TerminalHandle::make_room_for_conpty`]). Returns the pin that keeps it
 /// in sight, if there is any earlier output.
@@ -1185,7 +1639,7 @@ fn resize_grid<T: alacritty_terminal::event::EventListener>(term: &mut Term<T>, 
     }
 }
 
-/// Connects a terminal to its helper (see [`TerminalHandle::attach_host`])
+/// Connects a terminal to its helper (see [`Start::attach_host`])
 /// and shows the program's output until the program ends or the terminal
 /// lets go. Runs on a thread of its own.
 fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLink, queue: LinkQueue) {
@@ -1212,7 +1666,7 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
         {
             Ok(c) => {
                 connected = Some(c);
-                fresh = Some(new.then_type);
+                fresh = Some(new.resume);
             }
             Err(e) => {
                 tracing::error!(pane = %shared.pane, error = %e, "could not start the terminal's helper");
@@ -1252,17 +1706,17 @@ fn run_host_link(session: &Arc<Session>, run: u64, plan: HostPlan, link: &HostLi
         return;
     }
     tracing::info!(pane = %shared.pane, waits = welcome.is_none(), fresh = fresh.is_some(), "connected to the terminal's helper");
-    match &fresh {
-        Some(Some(line)) => TerminalHandle(session.clone()).type_soon(line.clone()),
-        Some(None) => {}
-        None => shared.asked_before(),
+    let is_fresh = fresh.is_some();
+    if !is_fresh {
+        shared.asked_before();
     }
-    if read_host(session, run, reader, link, welcome, fresh.is_some()) == HostEnd::Lost {
+    TerminalHandle(session.clone()).settle(run, fresh.flatten());
+    if read_host(session, run, reader, link, welcome, is_fresh) == HostEnd::Lost {
         shared.mark_exited(Some(run), None);
     }
 }
 
-/// Shows a remote terminal (see [`TerminalHandle::attach_remote`]): opens
+/// Shows a remote terminal (see [`Start::attach_remote`]): opens
 /// its channel, and opens it again each time the connection breaks, until
 /// the program ends or the terminal lets go. Runs on a thread of its own.
 fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &HostLink, queue: LinkQueue) {
@@ -1282,6 +1736,10 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
             return;
         }
         open.size = *shared.size.lock().unwrap();
+        if !broke {
+            // As it is now: the user may have said not to resume it.
+            open.start.resume = shared.opening.lock().unwrap().how.resume.clone().unwrap_or_default();
+        }
         let (opened, reader, writer) = match host.open_terminal(open.clone()) {
             Ok(channel) => channel,
             Err(OpenError::Failed(e)) => {
@@ -1361,8 +1819,15 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
             return;
         };
         tracing::info!(pane = %shared.pane, host = host.name(), fresh = opened.fresh, "remote terminal connected");
-        if let Some(line) = opened.then_type.filter(|_| opened.fresh) {
-            TerminalHandle(session.clone()).type_soon(line);
+        let line = opened.then_type.filter(|_| opened.fresh);
+        if broke {
+            // What was typed since goes through the link (see above).
+            if let Some(line) = line {
+                TerminalHandle(session.clone()).type_soon_into(run, line);
+            }
+        } else {
+            TerminalHandle(session.clone())
+                .settle(run, line.map(|line| Box::new(move |_: &Resume| Some(line.clone())) as Resumer));
         }
         if read_host(session, run, reader, link, welcome, opened.fresh) != HostEnd::Lost {
             return;
@@ -1682,6 +2147,178 @@ mod tests {
         assert_eq!(quote_program(r"C:\Program Files\Git\bin\bash.exe"), r#""C:\Program Files\Git\bin\bash.exe""#);
         assert_eq!(quote_program("pwsh.exe"), "pwsh.exe");
         assert_eq!(quote_program(r#""C:\a b\c.exe""#), r#""C:\a b\c.exe""#);
+    }
+
+    /// Programs started while the disk is slow: a channel stands in for what
+    /// is waited for.
+    #[cfg(unix)]
+    mod starting {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        use super::super::{GridSize, Resume, SpawnSpec, StartAs, TerminalHandle};
+        use crate::command::Event;
+        use crate::model::PaneId;
+        use crate::session::shell::ShellCommand;
+
+        fn terminal() -> (TerminalHandle, async_channel::Receiver<Event>) {
+            let (tx, rx) = async_channel::unbounded();
+            (TerminalHandle::new(PaneId(1), tx, Default::default(), 100, GridSize::default(), Default::default()), rx)
+        }
+
+        fn sh(script: &str) -> SpawnSpec {
+            let args = vec!["-c".to_owned(), script.to_owned()];
+            let shell = ShellCommand { program: "sh".into(), args };
+            SpawnSpec { shell, cwd: std::env::temp_dir(), env: Default::default(), raw_args: false }
+        }
+
+        fn text(t: &TerminalHandle) -> String {
+            t.with_content(|c| c.text())
+        }
+
+        fn wait(what: &str, t: &TerminalHandle, done: impl Fn() -> bool) {
+            let until = Instant::now() + Duration::from_secs(15);
+            while !done() {
+                assert!(Instant::now() < until, "timed out waiting for {what}:\n{}", text(t));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        #[test]
+        fn what_is_typed_and_resized_meanwhile_reaches_the_program() {
+            let (t, _events) = terminal();
+            let (go, ready) = mpsc::channel::<()>();
+            t.start(StartAs::default(), move |start| {
+                ready.recv().unwrap();
+                start.spawn(&sh("stty size; exec cat"), None).unwrap();
+            });
+            assert!(t.is_running() && t.shell_pid().is_none() && t.starting_since().is_some());
+            t.text("typed early\r");
+            t.type_soon("a line".into());
+            t.resize(GridSize { cols: 61, rows: 17, ..GridSize::default() });
+            assert!(!text(&t).contains("typed"));
+            go.send(()).unwrap();
+            wait("what was typed", &t, || text(&t).contains("typed early") && text(&t).contains("a line"));
+            let shown = text(&t);
+            assert!(shown.contains("17 61") && shown.find("a line") < shown.find("typed early"), "{shown}");
+            assert!(t.shell_pid().is_some() && t.starting_since().is_none());
+            t.shutdown();
+        }
+
+        fn command(line: &str) -> Option<Resume> {
+            Some(Resume { agent: None, command: Some(line.into()) })
+        }
+
+        /// A start that resumes what it is told to once `ready` says so.
+        fn resuming(t: &TerminalHandle, line: &str) -> mpsc::Sender<()> {
+            let (go, ready) = mpsc::channel::<()>();
+            t.start(StartAs { resume: command(line), ..StartAs::default() }, move |start| {
+                ready.recv().unwrap();
+                start.spawn(&sh("exec cat"), Some(Box::new(|from| from.command.clone()))).unwrap();
+            });
+            go
+        }
+
+        #[test]
+        fn what_is_typed_goes_to_what_is_resumed_not_to_the_shell_before_it() {
+            let (t, _events) = terminal();
+            let go = resuming(&t, "the resume line");
+            t.text("for the agent\r");
+            assert!(t.waiting_since().is_some() && !t.starts_blank());
+            go.send(()).unwrap();
+            wait("the shell", &t, || t.shell_pid().is_some());
+            // The shell runs, but not yet what it is for.
+            t.text("and this too\r");
+            wait("all of it", &t, || text(&t).matches("and this too").count() == 2);
+            let shown = text(&t);
+            let at = |what: &str| shown.find(what).unwrap_or_else(|| panic!("no {what:?}:\n{shown}"));
+            assert!(at("the resume line") < at("for the agent") && at("for the agent") < at("and this too"), "{shown}");
+            assert!(!shown.contains("linefor"), "not in one line:\n{shown}");
+            assert!(t.waiting_since().is_none());
+            t.shutdown();
+        }
+
+        #[test]
+        fn what_is_resumed_can_be_changed_until_it_is_typed() {
+            let (t, _events) = terminal();
+            let go = resuming(&t, "not any more");
+            t.change_resume(None);
+            t.text("typed\r");
+            go.send(()).unwrap();
+            wait("what was typed", &t, || text(&t).contains("typed"));
+            assert!(!text(&t).contains("not any more"), "{}", text(&t));
+
+            let go = resuming(&t, "codex resume");
+            t.type_line("claude instead");
+            go.send(()).unwrap();
+            wait("the other line", &t, || text(&t).contains("claude instead"));
+            std::thread::sleep(Duration::from_millis(600));
+            assert!(!text(&t).contains("codex resume"), "{}", text(&t));
+            t.shutdown();
+        }
+
+        #[test]
+        fn started_anew_or_closed_meanwhile_the_first_one_never_runs() {
+            let (t, _events) = terminal();
+            let (go, ready) = mpsc::channel::<()>();
+            t.start(StartAs::default(), move |start| {
+                ready.recv().unwrap();
+                assert!(!start.is_wanted());
+                start.spawn(&sh("echo first; exec cat"), None).unwrap();
+                start.fail("the first failed");
+            });
+            t.start(StartAs::default(), |start| start.spawn(&sh("echo second; exec cat"), None).unwrap());
+            go.send(()).unwrap();
+            wait("the second one", &t, || text(&t).contains("second"));
+            assert!(t.is_running() && !text(&t).contains("first"), "{}", text(&t));
+
+            let (go, ready) = mpsc::channel::<()>();
+            let (done, finished) = mpsc::channel::<()>();
+            t.start(StartAs::default(), move |start| {
+                ready.recv().unwrap();
+                start.spawn(&sh("echo third; exec cat"), None).unwrap();
+                done.send(()).unwrap();
+            });
+            t.shutdown();
+            go.send(()).unwrap();
+            finished.recv_timeout(Duration::from_secs(15)).unwrap();
+            assert_eq!(t.shell_pid(), None, "closed before it ran");
+        }
+
+        #[test]
+        fn one_that_cant_start_says_so_and_has_ended() {
+            let (t, events) = terminal();
+            t.start(StartAs::default(), |start| {
+                let shell = ShellCommand { program: "/no/such/program".into(), args: Vec::new() };
+                let missing = SpawnSpec { shell, ..sh("true") };
+                let failed = start.spawn(&missing, None).is_err();
+                start.fail(if failed { "it failed" } else { "it ran" });
+            });
+            wait("the notice", &t, || text(&t).contains("it failed"));
+            assert_eq!(t.start_error().as_deref(), Some("it failed"));
+            wait("its end", &t, || t.exit_status() == Some(None));
+            let mut said = std::iter::from_fn(|| events.try_recv().ok());
+            assert!(said.any(|e| matches!(e, Event::ProcessExited { code: None, .. })));
+        }
+
+        #[test]
+        fn what_was_saved_shows_above_the_new_program() {
+            let (t, _events) = terminal();
+            let (go, ready) = mpsc::channel::<()>();
+            t.restore(move || {
+                ready.recv().unwrap();
+                Some(b"from before\r\n".to_vec())
+            });
+            t.start(StartAs::default(), |start| start.spawn(&sh("echo from now; exec cat"), None).unwrap());
+            t.text("typed early\r");
+            assert!(t.is_restoring(), "nothing is saved over it");
+            go.send(()).unwrap();
+            wait("both", &t, || text(&t).contains("from now"));
+            let shown = text(&t);
+            assert!(shown.find("from before") < shown.find("from now"), "{shown}");
+            assert!(!t.is_restoring());
+            t.shutdown();
+        }
     }
 
     mod conpty {

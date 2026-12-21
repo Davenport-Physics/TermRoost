@@ -20,11 +20,18 @@ use crate::sidebar::{menu, muted_text};
 use crate::theme::{self, TEXT, Tone};
 use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, tip};
 
+/// What a folder's launch.json lists, or why it can't be read; `None` when
+/// there is none.
+type LaunchJson = Option<Result<Vec<Runnable>, String>>;
+
 /// What the Run tab has read and listed.
 #[derive(Default)]
 pub struct Runs {
-    /// Each folder's launch.json, as last read: `None` when it has none.
-    launch: HashMap<PathBuf, Option<Result<Vec<Runnable>, String>>>,
+    /// Each folder's launch.json, as last read.
+    launch: HashMap<PathBuf, LaunchJson>,
+    /// The folders whose launch.json is being read, and whether it is to be
+    /// read again after that: it may have changed since.
+    launch_reads: HashMap<PathBuf, bool>,
     /// What was listed to choose from, by project and choice.
     listed: HashMap<(ProjectId, String), Listing>,
     /// The own command whose menu is open.
@@ -45,6 +52,8 @@ enum Listing {
 pub enum RunsMsg {
     /// Read the folder's launch.json again.
     Refresh,
+    /// What the launch.json of a folder says.
+    LaunchRead(PathBuf, LaunchJson),
     /// Run the command with this key (see [`RunSpec::key`]).
     Run(String),
     Stop(PaneId),
@@ -67,7 +76,7 @@ impl RunsMsg {
     /// Whether the message can be logged: not the text of a command, which
     /// may hold a password.
     pub fn loggable(&self) -> bool {
-        !matches!(self, RunsMsg::DialogLine(_) | RunsMsg::Pick(..))
+        !matches!(self, RunsMsg::DialogLine(_) | RunsMsg::Pick(..) | RunsMsg::LaunchRead(..))
     }
 }
 
@@ -176,25 +185,41 @@ impl App {
             return Task::none();
         }
         self.runs.place = place;
-        self.read_launch_json(false);
-        self.list_choices(false)
+        Task::batch([self.read_launch_json(false), self.list_choices(false)])
     }
 
     /// Reads the launch.json of the folder commands run from, if it wasn't
-    /// read yet (or `again`), while the Run tab shows.
-    pub(crate) fn read_launch_json(&mut self, again: bool) {
+    /// read yet (or `again`), while the Run tab shows. On a thread: what was
+    /// read before shows until then.
+    pub(crate) fn read_launch_json(&mut self, again: bool) -> Task<Message> {
         if !self.run_tab_shown() {
-            return;
+            return Task::none();
         }
-        let Some((project, _, folder)) = self.run_place() else { return };
+        let Some((project, _, folder)) = self.run_place() else { return Task::none() };
         // A folder on another computer isn't read here.
-        if self.core.state().project(project).is_some_and(|p| p.host.is_some()) {
-            return;
+        if self.core.state().project(project).is_some_and(|p| p.host.is_some())
+            || (!again && self.runs.launch.contains_key(&folder))
+        {
+            return Task::none();
         }
-        if again || !self.runs.launch.contains_key(&folder) {
-            let read = run::vscode::read(&folder);
-            self.runs.launch.insert(folder, read);
+        if let Some(once_more) = self.runs.launch_reads.get_mut(&folder) {
+            *once_more |= again;
+            return Task::none();
         }
+        self.read_launch_json_of(folder)
+    }
+
+    fn read_launch_json_of(&mut self, folder: PathBuf) -> Task<Message> {
+        self.runs.launch_reads.insert(folder.clone(), false);
+        let (tx, rx) = async_channel::bounded(1);
+        let dir = folder.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(run::vscode::read(&dir));
+        });
+        Task::perform(
+            async move { rx.recv().await.unwrap_or_else(|_| Some(Err("reading it stopped".into()))) },
+            move |read| Message::Runs(RunsMsg::LaunchRead(folder.clone(), read)),
+        )
     }
 
     fn run_tab_shown(&self) -> bool {
@@ -211,8 +236,16 @@ impl App {
     pub(crate) fn update_runs(&mut self, msg: RunsMsg) -> Task<Message> {
         match msg {
             RunsMsg::Refresh => {
-                self.read_launch_json(true);
-                return self.list_choices(true);
+                return Task::batch([self.read_launch_json(true), self.list_choices(true)]);
+            }
+            RunsMsg::LaunchRead(folder, read) => {
+                let once_more = self.runs.launch_reads.remove(&folder) == Some(true);
+                self.runs.launch.insert(folder.clone(), read);
+                if once_more {
+                    return self.read_launch_json_of(folder);
+                }
+                // Its commands may have something to choose.
+                return self.list_choices(false);
             }
             RunsMsg::Run(key) => return self.run_command(&key),
             RunsMsg::Stop(pane) => {
@@ -643,7 +676,7 @@ mod tests {
     fn the_run_tab_lists_and_runs_commands() {
         let dir = tempfile::tempdir().unwrap();
         let (mut app, project) = app_with_a_project(dir.path());
-        let _ = app.update(Message::Shortcut(crate::keymap::Action::ToggleRun));
+        crate::run_through(&mut app, Message::Shortcut(crate::keymap::Action::ToggleRun));
         assert_eq!(app.shown_side_tab(), SideTab::Run);
         assert!(app.prefs.side_run, "remembered");
         let listed = app.runnables(project, dir.path());
@@ -683,6 +716,49 @@ mod tests {
         let _ = app.update(Message::Runs(RunsMsg::Delete(own)));
         assert_eq!(app.core.state().commands_of(project).count(), 0);
         assert_eq!(sessions(&app, project).len(), 3);
+    }
+
+    #[test]
+    fn a_file_changed_while_it_is_read_is_read_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, project) = app_with_a_project(dir.path());
+        let folder = dir.path().to_path_buf();
+        let _reading = app.update(Message::ShowPanel(SideTab::Run));
+        // Asked for again before the answer came, which is the old one.
+        let _ = app.update(Message::Runs(RunsMsg::Refresh));
+        crate::run_through(&mut app, Message::Runs(RunsMsg::LaunchRead(folder.clone(), None)));
+        assert_eq!(app.runnables(project, &folder).len(), 2, "as it is now");
+        assert!(app.runs.launch_reads.is_empty());
+    }
+
+    /// A named pipe stands in for a file that a busy disk holds back: reading
+    /// it waits until something is written.
+    #[cfg(unix)]
+    #[test]
+    fn the_run_tab_shows_while_the_disk_is_busy() {
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, project) = app_with_a_project(dir.path());
+        let file = dir.path().join(".vscode").join("launch.json");
+        let says = std::fs::read(&file).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        assert!(std::process::Command::new("mkfifo").arg(&file).status().unwrap().success());
+        let answers = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            std::fs::write(&file, says).unwrap();
+        });
+
+        let asked = Instant::now();
+        let reading = app.update(Message::ShowPanel(SideTab::Run));
+        let tab = sessions(&app, project)[0];
+        let _ = app.update(Message::SelectTab(tab));
+        assert!(asked.elapsed() < Duration::from_secs(1), "the window waited: {:?}", asked.elapsed());
+        assert!(app.runnables(project, dir.path()).is_empty());
+
+        crate::run_task(&mut app, reading);
+        assert_eq!(app.runnables(project, dir.path()).len(), 2, "listed once it is read");
+        answers.join().unwrap();
     }
 
     #[test]

@@ -711,6 +711,23 @@ pub enum Message {
     /// Show a terminal here again that a window of its own shows.
     BringBack(PaneId),
 
+    /// Whether an agent to start has to be installed first (`install`: how).
+    /// `request`: which one it was looked into for.
+    AgentChecked {
+        request: u64,
+        pane: PaneId,
+        kind: AgentKind,
+        args: String,
+        install: Option<String>,
+    },
+
+    /// It still isn't known for this request: say what is waited for.
+    AgentCheckWaits {
+        request: u64,
+        pane: PaneId,
+        kind: AgentKind,
+    },
+
     /// Show the right panel on this tab, or hide it if it already shows it.
     TogglePanel(SideTab),
     /// Show the right panel on this tab.
@@ -878,6 +895,14 @@ pub struct App {
     /// What each file took the place of on screen as it was opened to be
     /// read (`None`: the terminals), to show again if it can't be read.
     pub(crate) shown_before: HashMap<DocId, Option<DocId>>,
+    /// The files a terminal editor is being looked for to open: where each
+    /// is, and its session's folder, as it was asked for.
+    pub(crate) finding_editors: HashMap<DocId, (PathBuf, PathBuf)>,
+    /// The agents to start of which it isn't known yet whether they are
+    /// installed, by terminal: which request, and how much the terminal was
+    /// used by then (see `TerminalHandle::uses`).
+    agent_checks: HashMap<PaneId, (u64, Option<(u64, u64)>)>,
+    agents_asked: u64,
     /// The usages last listed in each session: by a Neovim for the right
     /// panel, or by the built-in editor.
     pub(crate) usages: HashMap<TabId, Listed>,
@@ -1093,6 +1118,9 @@ impl App {
             log_menu: None,
             go_to: HashMap::new(),
             shown_before: HashMap::new(),
+            finding_editors: HashMap::new(),
+            agent_checks: HashMap::new(),
+            agents_asked: 0,
             usages: HashMap::new(),
             usages_files: 0,
             nvim_setup_now: false,
@@ -1228,7 +1256,7 @@ impl App {
         tracing::debug!(theme = %def.name, terminal = %term.name, "applying theme");
         self.ui_theme = def.iced_theme();
         self.core.set_palette(term.palette());
-        self.sync_nvim_colors();
+        self.sync_nvim_setup();
     }
 
     pub fn title(&self) -> String {
@@ -1680,9 +1708,10 @@ impl App {
                     // In case the system lost track of a change (its queue can overflow).
                     let files = self.refresh_files();
                     // launch.json may have changed meanwhile.
-                    self.read_launch_json(true);
+                    let launch = self.read_launch_json(true);
                     let listed = self.list_choices(false);
-                    return Task::batch([self.update(Message::Editor(EditorMsg::DiskPoll)), changes, files, listed]);
+                    let disk = self.update(Message::Editor(EditorMsg::DiskPoll));
+                    return Task::batch([disk, changes, files, launch, listed]);
                 }
                 // An open list reads what comes in: not while the user is elsewhere.
                 self.close_inbox();
@@ -2161,7 +2190,7 @@ impl App {
             Message::NvimThemesInstall(InstallEvent::Done(Ok(_))) => {
                 self.nvim_themes_install = InstallState::Idle;
                 // One of them may be chosen already.
-                self.sync_nvim_colors();
+                self.sync_nvim_setup();
             }
             Message::NvimThemesInstall(InstallEvent::Done(Err(e))) => {
                 tracing::warn!(error = %e, "installing the Neovim themes failed");
@@ -2170,7 +2199,7 @@ impl App {
             Message::NvimTheme(key) => {
                 self.prefs.nvim_theme = key;
                 self.mark_prefs();
-                self.sync_nvim_colors();
+                self.sync_nvim_setup();
             }
             Message::BashInstall(InstallEvent::Progress(p)) => {
                 if matches!(self.bash_install, InstallState::Running(_)) {
@@ -2493,8 +2522,7 @@ impl App {
                     }
                     // Not deleting after all: back to the archive.
                     Some(Dialog::ConfirmDeleteArchived(_)) => {
-                        self.reopen_archive();
-                        return Task::none();
+                        return self.reopen_archive();
                     }
                     // A note being renamed goes with the popup.
                     Some(Dialog::Notes)
@@ -2635,6 +2663,14 @@ impl App {
                 return self.start_agent(pane, kind, args);
             }
 
+            Message::AgentChecked { request, pane, kind, args, install } => {
+                return self.agent_checked(request, pane, kind, args, install);
+            }
+            Message::AgentCheckWaits { request, pane, kind } => {
+                if self.agent_checks.get(&pane).is_some_and(|(latest, _)| *latest == request) {
+                    self.notice = Some(looking_for(kind));
+                }
+            }
             Message::TogglePanel(tab) => {
                 if self.prefs.panel_open && self.shown_side_tab() == tab {
                     return self.update(Message::ClosePanel);
@@ -3027,14 +3063,74 @@ impl App {
         self.focus_active()
     }
 
-    /// Starts `kind` in `pane`, or asks first when it has to be installed.
+    /// Starts `kind` in `pane`, or asks first when it has to be installed,
+    /// which a thread finds out. Asked again before that, only the last one
+    /// is started.
     fn start_agent(&mut self, pane: PaneId, kind: AgentKind, args: String) -> Task<Message> {
-        if let Some(command) = self.core.agent_install_command(pane, kind) {
-            self.dialog = Some(Dialog::InstallAgent { pane, kind, args, command });
+        self.agents_asked += 1;
+        let request = self.agents_asked;
+        self.agent_checks.insert(pane, (request, self.core.terminal(pane).map(|t| t.uses())));
+        let check = self.core.agent_install_check(pane, kind);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(check());
+        });
+        let checked = Task::perform(async move { rx.recv().await.ok().flatten() }, move |install| {
+            Message::AgentChecked { request, pane, kind, args: args.clone(), install }
+        });
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            std::thread::sleep(AGENT_CHECK_SHOWN_AFTER);
+            let _ = tx.send_blocking(());
+        });
+        let waits = Task::perform(async move { rx.recv().await.ok() }, move |_| Message::AgentCheckWaits {
+            request,
+            pane,
+            kind,
+        });
+        Task::batch([checked, waits, self.focus_active()])
+    }
+
+    /// It is known whether `kind` has to be installed (`install`: how) to
+    /// start in `pane`.
+    fn agent_checked(
+        &mut self,
+        request: u64,
+        pane: PaneId,
+        kind: AgentKind,
+        args: String,
+        install: Option<String>,
+    ) -> Task<Message> {
+        // The answer for one asked for before says nothing of the last one.
+        let Some((_, used)) = self.agent_checks.get(&pane).copied().filter(|(latest, _)| *latest == request) else {
+            return Task::none();
+        };
+        self.agent_checks.remove(&pane);
+        if self.notice.as_ref() == Some(&looking_for(kind)) {
+            self.notice = None;
+        }
+        if self.core.state().pane(pane).is_none() {
+            return Task::none();
+        }
+        if let Some(command) = install {
+            if self.dialog.is_none() {
+                self.dialog = Some(Dialog::InstallAgent { pane, kind, args, command });
+            } else {
+                // Not over what the user opened since.
+                self.notice = Some(format!("{} isn't installed. Start it again to install it.", kind.label()));
+            }
+            return Task::none();
+        }
+        if self.core.terminal(pane).map(|t| t.uses()) != used {
+            // Its command would land in what they are typing, or running.
+            self.notice = Some(format!(
+                "{} wasn't started: its terminal was used while it was looked for. Start it again if you still want it.",
+                kind.label()
+            ));
             return Task::none();
         }
         self.dispatch(Command::StartAgent { pane, kind, args });
-        self.focus_active()
+        Task::none()
     }
 
     /// Saves everything, stops the terminals and exits.
@@ -3585,6 +3681,13 @@ impl App {
 /// What the app hears of whatever happens in its window, also when a
 /// widget took it: the keys that close, confirm and move through dialogs,
 /// the mouse's back and forward buttons, and what becomes of the window.
+/// How long finding out whether an agent is installed may take before that is said.
+const AGENT_CHECK_SHOWN_AFTER: Duration = Duration::from_millis(700);
+
+fn looking_for(kind: AgentKind) -> String {
+    format!("Looking for {}…", kind.label())
+}
+
 pub(crate) fn window_event(event: iced::Event, _status: iced::event::Status, id: window::Id) -> Option<Message> {
     match event {
         iced::Event::Keyboard(keyboard::Event::KeyPressed {
@@ -3704,6 +3807,45 @@ fn fill_name_from_dir(name: &mut String, dir: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agent_is_started_once_and_not_into_what_is_being_typed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = crate::editor::tests::app_with_a_project(dir.path(), dir.path());
+        let pane = app.core.state().active_tab().unwrap().focused_pane.unwrap();
+        let agent = |app: &App| app.core.state().pane(pane).unwrap().agent.clone();
+        let found = |app: &App, request| {
+            assert!(request <= app.agents_asked);
+            let (kind, args) = (AgentKind::Claude, String::new());
+            Message::AgentChecked { request, pane, kind, args, install: None }
+        };
+
+        let _ = app.update(Message::StartAgent(pane, AgentKind::Claude));
+        app.core.terminal(pane).unwrap().text("git st");
+        let _ = app.update(found(&app, 1));
+        assert!(agent(&app).is_none(), "the user is typing");
+        assert!(app.notice.take().unwrap().starts_with("Claude Code wasn't started"));
+
+        // Picked twice: only the last one counts.
+        let _ = app.update(Message::StartAgent(pane, AgentKind::Claude));
+        let _ = app.update(Message::StartAgent(pane, AgentKind::Claude));
+        let _ = app.update(found(&app, 2));
+        assert!(agent(&app).is_none());
+        let _ = app.update(Message::AgentCheckWaits { request: 3, pane, kind: AgentKind::Claude });
+        assert_eq!(app.notice, Some(looking_for(AgentKind::Claude)));
+        let _ = app.update(found(&app, 3));
+        assert!(agent(&app).is_some() && app.notice.is_none());
+        let _ = app.update(Message::AgentCheckWaits { request: 3, pane, kind: AgentKind::Claude });
+        assert!(app.notice.is_none(), "it is known by now");
+
+        // One to install is asked about, but not over another dialog.
+        let _ = app.update(Message::StartAgent(pane, AgentKind::Codex));
+        app.dialog = Some(Dialog::Notes);
+        let (kind, args) = (AgentKind::Codex, String::new());
+        let _ = app.update(Message::AgentChecked { request: 4, pane, kind, args, install: Some("get it".into()) });
+        assert!(matches!(app.dialog, Some(Dialog::Notes)));
+        assert!(app.notice.as_ref().unwrap().starts_with("Codex isn't installed"));
+    }
 
     #[test]
     fn moving_one_place_stops_at_the_ends() {

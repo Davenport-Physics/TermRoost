@@ -198,8 +198,9 @@ impl App {
 
     /// The colors Neovim gets, with Terminal Rooster's setup: the chosen
     /// theme's, on its page. With none chosen, the terminal's own page
-    /// stays, under the code colors for its tone.
-    pub(crate) fn nvim_colors(&self) -> Colors {
+    /// stays, under the code colors for its tone. What this returns looks
+    /// whether the chosen plugin is installed: call it on a thread.
+    pub(crate) fn nvim_colors(&self) -> impl Fn() -> Colors + Send + 'static {
         let colors = match self.prefs.code_theme {
             Some(theme) => theme.for_neovim(None),
             None => {
@@ -209,24 +210,30 @@ impl App {
                 CodeTheme::default_for(dark).for_neovim(Some((background, text)))
             }
         };
-        Colors { plugin: self.nvim_plugin(), ..colors }
+        // The colorscheme of a theme plugin chosen for Neovim, while the
+        // plugins are installed.
+        let scheme = self.prefs.nvim_theme.as_deref().and_then(nvim_themes::find);
+        let plugin = scheme.map(|scheme| Plugin {
+            colorscheme: scheme.colorscheme.to_owned(),
+            background: scheme.background.map(str::to_owned),
+        });
+        move || Colors { plugin: plugin.clone().filter(|_| nvim_themes::installed().is_some()), ..colors.clone() }
     }
 
-    /// The colorscheme of a theme plugin chosen for Neovim, while the
-    /// plugins are installed.
-    fn nvim_plugin(&self) -> Option<Plugin> {
-        let scheme = nvim_themes::find(self.prefs.nvim_theme.as_deref()?)?;
-        nvim_themes::installed()?;
-        Some(Plugin { colorscheme: scheme.colorscheme.to_owned(), background: scheme.background.map(str::to_owned) })
-    }
-
-    /// Tells the Neovims that run with the setup of the colors now: after
-    /// a change of theme, the interface's or the code's.
-    pub(crate) fn sync_nvim_colors(&self) {
+    /// Tells the Neovims that run with the setup of the colors and settings
+    /// now: after a change of theme, the interface's or the code's, or of
+    /// where usages show.
+    pub(crate) fn sync_nvim_setup(&self) {
         // A test's app would write the setup of the user's own.
         #[cfg(not(test))]
-        if let Err(e) = termroost_core::lsp::nvim::write_colors(&self.nvim_colors()) {
-            tracing::warn!(error = %e, "could not write the colors of Terminal Rooster's Neovim setup");
+        {
+            use termroost_core::lsp::nvim;
+            nvim::want(self.nvim_settings(), self.nvim_colors());
+            std::thread::spawn(|| {
+                if let Err(e) = nvim::update() {
+                    tracing::warn!(error = %e, "could not bring Terminal Rooster's Neovim setup up to date");
+                }
+            });
         }
     }
 

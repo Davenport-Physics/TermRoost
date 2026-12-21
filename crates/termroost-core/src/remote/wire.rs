@@ -352,7 +352,7 @@ pub(crate) struct StartSpec {
 
 /// What a restored terminal types: its agent's session if that is saved on
 /// the host (else the agent afresh), or else its own resume command.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Resume {
     pub agent: Option<AgentSession>,
     pub command: Option<String>,

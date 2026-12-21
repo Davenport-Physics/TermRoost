@@ -17,7 +17,7 @@ use iced::advanced::{Clipboard, Shell};
 use iced::alignment::Vertical;
 use iced::font::{Style as FontStyle, Weight};
 use iced::keyboard::{self, Key, key::Named};
-use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme};
+use iced::{Color, Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Theme, window};
 use termroost_core::{
     self as core, CursorShape, GridSize, MouseButton as CoreButton, MouseEventKind, MouseInput, Rgb, SelectionKind,
     TerminalHandle,
@@ -25,6 +25,16 @@ use termroost_core::{
 
 use crate::keymap::{self, Action, Keymap};
 use crate::theme::{self, MONO};
+
+/// How long a program may take to start before the terminal says that it
+/// waits: usually it is there at once.
+const STARTING_SHOWN_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Since when what is typed into a terminal waits for the disk here, while
+/// it does. (One of another computer says itself what it waits for.)
+fn waits_for_disk(terminal: &core::TerminalHandle) -> Option<std::time::Instant> {
+    terminal.waiting_since().filter(|_| terminal.remote().is_none())
+}
 
 const PADDING: f32 = 4.0;
 const LINE_FACTOR: f32 = 1.25;
@@ -305,6 +315,12 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
         let handle = &self.handle;
 
         match event {
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                let says_so = waits_for_disk(handle).map(|since| since + STARTING_SHOWN_AFTER);
+                if let Some(at) = says_so.filter(|at| at > now) {
+                    shell.request_redraw_at(at);
+                }
+            }
             Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => state.modifiers = *mods,
             Event::Keyboard(keyboard::Event::KeyPressed { key, physical_key, modifiers, text, .. }) => {
                 if !self.has_keyboard() {
@@ -479,14 +495,17 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
             renderer.with_layer(bounds, |r| draw_cells(r, c, &m, bounds, focused));
         });
 
-        if let Some(code) = exited {
-            let msg = match (code, self.runs_command) {
-                (Some(0), true) => "done · press Enter to run it again".to_owned(),
-                (Some(code), true) => format!("exited with code {code} · press Enter to run it again"),
-                (None, true) => "stopped · press Enter to run it again".to_owned(),
-                (Some(code), false) => format!("process exited with code {code} · press Enter to restart"),
-                (None, false) => "process exited · press Enter to restart".to_owned(),
-            };
+        let starting = waits_for_disk(&self.handle).is_some_and(|since| since.elapsed() >= STARTING_SHOWN_AFTER);
+        let msg = exited.map(|code| match (code, self.runs_command) {
+            (Some(0), true) => "done · press Enter to run it again".to_owned(),
+            (Some(code), true) => format!("exited with code {code} · press Enter to run it again"),
+            (None, true) => "stopped · press Enter to run it again".to_owned(),
+            (Some(code), false) => format!("process exited with code {code} · press Enter to restart"),
+            (None, false) => "process exited · press Enter to restart".to_owned(),
+        });
+        if let Some(msg) =
+            msg.or_else(|| starting.then(|| "waiting for the disk · what you type isn't lost".to_owned()))
+        {
             let h = m.cell_h + 8.0;
             let bar = Rectangle { x: bounds.x, y: bounds.y + bounds.height - h, width: bounds.width, height: h };
             renderer.fill_quad(Quad { bounds: bar, ..Quad::default() }, Color::from_rgba8(224, 175, 104, 0.92));

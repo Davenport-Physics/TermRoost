@@ -27,7 +27,9 @@ enum Stage {
     #[default]
     None,
     /// The shell will ask; what is typed waits, until then at the latest.
-    Coming(Instant),
+    /// `None`: it wasn't told to yet (it may still be starting), and until
+    /// then all that is typed waits.
+    Coming(Option<Instant>),
     /// The shell will ask, but the user didn't want to wait.
     ComingUnheld,
     Asked,
@@ -39,14 +41,25 @@ impl KeyQuestion {
     /// A shell was started that will ask, or (`false`) one that won't.
     pub fn start(&mut self, asks: bool) {
         self.held.clear();
-        self.stage = if asks { Stage::Coming(Instant::now() + PATIENCE) } else { Stage::None };
+        self.stage = if asks { Stage::Coming(None) } else { Stage::None };
+    }
+
+    /// The shell was told to ask (`asks`), or got all it gets without that:
+    /// then there is no question, and what was typed for it is dropped, as
+    /// the shell would show it.
+    pub fn line_typed(&mut self, asks: bool) {
+        match self.stage {
+            Stage::Coming(None) if asks => self.stage = Stage::Coming(Some(Instant::now() + PATIENCE)),
+            Stage::Coming(None) | Stage::ComingUnheld if !asks => self.start(false),
+            _ => {}
+        }
     }
 
     /// What to send now of what the user typed.
     pub fn typed(&mut self, bytes: Vec<u8>, now: Instant) -> Vec<u8> {
         let interrupt = bytes == [INTERRUPT];
         match self.stage {
-            Stage::Coming(until) if interrupt || now > until => {
+            Stage::Coming(until) if interrupt || until.is_some_and(|until| now > until) => {
                 // Not sent late: it was meant for the question.
                 self.held.clear();
                 self.stage = Stage::ComingUnheld;
@@ -118,6 +131,7 @@ mod tests {
         assert!(q.asked().is_empty() && !q.is_open(), "a program that says so isn't ours");
 
         q.start(true);
+        q.line_typed(true);
         assert!(q.typed(b"\x1b[200~key\n\x1b[201~".to_vec(), now).is_empty());
         assert!(q.typed(b"\r".to_vec(), now).is_empty() && q.is_open());
         assert_eq!(q.asked(), b"key\r\r");
@@ -131,6 +145,25 @@ mod tests {
         assert!(!q.is_running());
         q.answered();
         assert!(!q.is_running(), "it didn't ask");
+    }
+
+    #[test]
+    fn a_shell_slow_to_start_shows_no_key() {
+        let mut q = KeyQuestion::default();
+        q.start(true);
+        // However long it takes until it is told to ask.
+        let much_later = Instant::now() + PATIENCE * 10;
+        assert!(q.typed(b"key".to_vec(), much_later).is_empty());
+        q.line_typed(true);
+        assert!(q.typed(b"\r".to_vec(), Instant::now()).is_empty());
+        assert_eq!(q.asked(), b"key\r");
+
+        // It won't be: what was typed for the question goes nowhere.
+        q.start(true);
+        assert!(q.typed(b"key".to_vec(), Instant::now()).is_empty());
+        q.line_typed(false);
+        assert!(!q.is_open() && q.asked().is_empty());
+        assert_eq!(q.typed(b"ls".to_vec(), Instant::now()), b"ls");
     }
 
     #[test]
@@ -151,6 +184,7 @@ mod tests {
         for (bytes, later) in [(vec![INTERRUPT], Duration::ZERO), (b"y".to_vec(), PATIENCE * 2)] {
             let mut q = KeyQuestion::default();
             q.start(true);
+            q.line_typed(true);
             assert!(q.typed(b"key".to_vec(), Instant::now()).is_empty());
             assert_eq!(q.typed(bytes.clone(), Instant::now() + later), bytes);
             assert_eq!(q.typed(b"z".to_vec(), Instant::now()), b"z");

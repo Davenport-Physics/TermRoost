@@ -116,13 +116,45 @@ pub fn dir() -> Option<PathBuf> {
     bundle::local_data_subdir("nvim-setup")
 }
 
-/// Writes the setup where it isn't current and returns its `init.lua`, for
-/// `nvim -u`.
-pub fn prepare(settings: Settings, colors: &Colors) -> crate::Result<PathBuf> {
+/// What the setup is to hold of Terminal Rooster's settings.
+type Wanted = (Settings, Box<dyn Fn() -> Colors + Send>);
+
+/// What it was last told to hold (see [`want`]).
+static WANTED: Mutex<Option<Wanted>> = Mutex::new(None);
+/// Held while the setup's files are written: one thread at a time, so that
+/// none takes another's file away half done, and what is wanted last stays.
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Says what the setup is to hold from now on. Writing it is for
+/// [`prepare`] and [`update`], on a thread: that waits for the disk.
+/// `colors` may look at the disk too.
+pub fn want(settings: Settings, colors: impl Fn() -> Colors + Send + 'static) {
+    *WANTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((settings, Box::new(colors)));
+}
+
+/// What was wanted last. Call it while writing.
+fn wanted() -> (Settings, Colors) {
+    let wanted = WANTED.lock().unwrap_or_else(PoisonError::into_inner).take();
+    let Some((settings, colors)) = wanted else { return Default::default() };
+    // Not locked while it looks at the disk: the window says what it wants.
+    let found = colors();
+    WANTED.lock().unwrap_or_else(PoisonError::into_inner).get_or_insert((settings, colors));
+    (settings, found)
+}
+
+/// Writes the setup where it isn't what is wanted (see [`want`]) and returns
+/// its `init.lua`, for `nvim -u`.
+pub fn prepare() -> crate::Result<PathBuf> {
     let dir = dir().ok_or(Error::NoDataDir)?;
-    write_setup(&dir, settings, colors)?;
+    write_wanted(&dir)?;
     write_servers()?;
     Ok(dir.join("init.lua"))
+}
+
+fn write_wanted(dir: &Path) -> crate::Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
+    let (settings, colors) = wanted();
+    write_setup(dir, settings, &colors)
 }
 
 /// The setup's own files, in `dir`.
@@ -136,12 +168,15 @@ fn write_setup(dir: &Path, settings: Settings, colors: &Colors) -> crate::Result
     write_json(dir, COLORS, colors)
 }
 
-/// Brings the setup's copy of the colors up to date: the Neovims that run
-/// take them on at once. Nothing to do before Neovim first ran with the
-/// setup.
-pub fn write_colors(colors: &Colors) -> crate::Result<()> {
+/// Brings the setup's copies of the settings and the colors up to date with
+/// what is wanted (see [`want`]): the Neovims that run take them on at once.
+/// Nothing to do before Neovim first ran with the setup.
+pub fn update() -> crate::Result<()> {
+    let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(dir) = dir().filter(|d| d.is_dir()) else { return Ok(()) };
-    write_json(&dir, COLORS, colors)
+    let (settings, colors) = wanted();
+    write_json(&dir, SETTINGS, &settings)?;
+    write_json(&dir, COLORS, &colors)
 }
 
 fn write_json(dir: &Path, name: &str, value: &impl Serialize) -> crate::Result<()> {
@@ -149,19 +184,11 @@ fn write_json(dir: &Path, name: &str, value: &impl Serialize) -> crate::Result<(
     write_if_changed(&dir.join(name), &json)
 }
 
-/// Brings the setup's copy of the settings up to date. Nothing to do
-/// before Neovim first ran with the setup.
-pub fn write_settings(settings: Settings) -> crate::Result<()> {
-    let Some(dir) = dir().filter(|d| d.is_dir()) else { return Ok(()) };
-    write_json(&dir, SETTINGS, &settings)
-}
-
 /// Brings the setup's list of installed servers up to date. Nothing to do
 /// before Neovim first ran with the setup.
 pub fn write_servers() -> crate::Result<()> {
     // One at a time, so the list of an install that finished earlier
     // can't land after a newer one.
-    static WRITING: Mutex<()> = Mutex::new(());
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(dir) = dir().filter(|d| d.is_dir()) else { return Ok(()) };
     let json = serde_json::to_string_pretty(&super::servers()).map_err(|e| Error::Invalid(e.to_string()))?;
@@ -239,6 +266,20 @@ mod tests {
         assert!(COLORSCHEME.contains(COLORS) && COLORSCHEME.contains(&format!("colors_name = '{COLORSCHEME_NAME}'")));
         // The setup applies it, and again when the colors change.
         assert!(INIT.contains(&format!("'{COLORSCHEME_NAME}'")) && INIT.contains(&format!("'{COLORS}'")));
+    }
+
+    #[test]
+    fn files_opened_at_once_write_the_setup_one_after_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let setup = dir.path().join("nvim-setup");
+        std::thread::scope(|s| {
+            for n in 0..40 {
+                want(Settings::default(), move || Colors { name: format!("theme {n}"), ..Colors::default() });
+                s.spawn(|| write_wanted(&setup).unwrap());
+            }
+        });
+        let colors = std::fs::read_to_string(setup.join(COLORS)).unwrap();
+        assert!(colors.contains("theme 39"), "the last one stays: {colors}");
     }
 
     #[test]

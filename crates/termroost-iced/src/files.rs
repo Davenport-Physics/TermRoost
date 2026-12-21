@@ -593,6 +593,7 @@ impl App {
         self.check_files_host(&machine);
         // Watched before they're read, so no change falls in between.
         self.watch_files();
+        let watched = self.files.watch.settled();
         let (dirs, busy): (Vec<PathBuf>, Vec<PathBuf>) =
             dirs.into_iter().partition(|d| self.files.reading.insert(d.clone()));
         self.files.again.extend(busy);
@@ -602,6 +603,7 @@ impl App {
         let (tx, rx) = async_channel::bounded(1);
         let host = machine.host().map(str::to_owned);
         std::thread::spawn(move || {
+            watched.wait();
             let _ = tx.send_blocking(machine.list_dirs(dirs));
         });
         Task::perform(async move { rx.recv().await.unwrap_or_default() }, move |listed| {
@@ -813,10 +815,10 @@ impl App {
                 if self.files.rename.as_ref().is_some_and(|r| r.path == from) {
                     self.files.rename = None;
                 }
-                self.follow_move(&from, &to);
+                let followed = self.follow_move(&from, &to);
                 // A folder that was open is read under its new name, once it is listed.
                 let read = self.read_dirs(from.parent().map(Path::to_path_buf).into_iter().collect());
-                Task::batch([read, self.focus_active()])
+                Task::batch([followed, read, self.focus_active()])
             }
             FilesMsg::Renamed { from, result: Err(e) } => {
                 match self.files.rename.as_mut().filter(|r| r.path == from) {
@@ -889,12 +891,13 @@ impl App {
                 if moved.is_empty() {
                     return Task::none();
                 }
-                let mut dirs = Vec::new();
+                let (mut dirs, mut tasks) = (Vec::new(), Vec::new());
                 for (from, to) in &moved {
-                    self.follow_move(from, to);
+                    tasks.push(self.follow_move(from, to));
                     dirs.extend(from.parent().map(Path::to_path_buf));
                 }
-                self.show_arrivals(&into, dirs)
+                tasks.push(self.show_arrivals(&into, dirs));
+                Task::batch(tasks)
             }
             FilesMsg::Dropped { file, into } => {
                 match &mut self.dialog {
@@ -958,7 +961,7 @@ impl App {
 
     /// Follows a file or folder that moved from `from` to `to`: the folders
     /// open inside it stay open, and the files open from it stay open.
-    fn follow_move(&mut self, from: &Path, to: &Path) {
+    fn follow_move(&mut self, from: &Path, to: &Path) -> Task<Message> {
         let expanded = std::mem::take(&mut self.files.expanded);
         self.files.expanded =
             expanded.into_iter().map(|dir| file_moves::moved_path(&dir, from, to).unwrap_or(dir)).collect();
@@ -972,7 +975,7 @@ impl App {
         {
             rename.path = path;
         }
-        self.follow_moved_docs(from, to);
+        self.follow_moved_docs(from, to)
     }
 
     /// Starts naming a new file, or a new `folder`, in `dir`.

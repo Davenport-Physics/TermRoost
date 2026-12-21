@@ -31,6 +31,17 @@ The Cargo workspace contains four application crates (plus `xtask` for setup and
 - **`termroost-tui`** — Terminal front end built on `ratatui` (`terminalrooster-tui`). Renders each terminal grid into the `ratatui` buffer and maps default/ANSI colors back to the outer terminal's palette.
 - **`termroost-remote`** — `terminalrooster-remote`, the helper copied to [remote hosts](remote.md). It is a thin `main` around the core's `remote::serve` (and `host::serve` for each terminal there). The app programs can be the helper too (`terminalrooster remote`), which is what gets copied when there is no static build at hand.
 
+### Waiting for the disk
+
+Everything the user does goes through the front end's one thread, so nothing on it may wait for the disk: while something else keeps the disk busy, a look at a folder that is usually instant can take a second, and switching sessions needs dozens. `App::update` and `App::view` use what is in memory; what has to be read is read on a thread, and arrives as a message. (A few dialogs and the settings still look at a folder or two themselves.) By the time it arrives things may have changed, so whoever handles it checks that it is still about the same file, folder or request.
+
+- **Saving** goes to the store's writer thread; `core.dispatch` never waits for it.
+- **Starting a terminal** happens on a thread of the terminal's own (`TerminalHandle::start`). `Core` gathers what it knows in a `start::Starter`, which then looks for the folder, a helper that kept it running and the conversation to resume, and starts the program. Until it runs, the terminal counts as running and holds what is typed: the program first gets the line that resumes an agent, if any, then what the user typed, which is meant for that agent and not for the shell. Work for one terminal is done in order (`TerminalHandle::later`), and a start that was overtaken (the terminal was closed, or started again) sees that it isn't wanted. Saved scrollback is read the same way; autosave leaves the terminal alone until it shows.
+- **Watching folders** (`folder_watch`), **language servers** and **terminal editors** are looked for and started on threads too.
+- **Logs** are written by threads, standard error included.
+
+`tests/busy_disk.rs` in the core holds a file back with a named pipe and checks that sessions still show and take input.
+
 ### Remote hosts
 
 A project's `host` names the SSH host its folder is on. The core's `remote` module runs `ssh <host>`, which starts the helper there; the module docs say how it is found and copied. One connection per host carries frames both ways (`remote::wire`): numbered requests and their JSON answers, and channels, each a byte stream to one terminal's own helper on the host (the same `host` helper as for terminals that keep running here, reached over loopback TCP there). A terminal's thread connects again whenever the connection breaks, and the helper there shows it as it is. Agent detection runs on the host and reports back through scans.

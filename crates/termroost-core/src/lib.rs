@@ -37,6 +37,7 @@ mod resources;
 pub mod run;
 pub mod search;
 pub mod session;
+mod start;
 pub mod store;
 pub mod subagents;
 
@@ -65,8 +66,9 @@ pub use session::{Activity, GridSize, SelectionKind, TerminalHandle};
 
 use paths::InstanceLock;
 use remote::client::Remotes;
-use remote::wire::{OpenMode, OpenTerminal, Request, Resume, StartSpec};
-use session::{Background, HostPlan, NewHost, RemotePlan, SpawnSpec};
+use remote::wire::Request;
+use session::{Background, HostPlan, SpawnSpec, StartAs};
+use start::{How, Starter};
 use store::{Store, StoreOp};
 
 /// The name of a group made by [`Command::GroupProjects`].
@@ -129,14 +131,20 @@ pub struct LeftDir {
     pub busy: Vec<PaneId>,
     /// The processes of the terminals that were stopped or restarted.
     pub pids: Vec<u32>,
+    /// The directory, if it is on this computer: programs may still be
+    /// starting in it.
+    pub dir: Option<PathBuf>,
 }
 
 impl LeftDir {
     /// Waits until the processes that were in the directory have exited
-    /// (stopping takes a moment), for at most `timeout`. Returns whether they
-    /// all did. Blocks, so call it off the GUI thread.
+    /// (stopping takes a moment), and those only being started in it were
+    /// given up, for at most `timeout`. Returns whether they all did. Blocks,
+    /// so call it off the GUI thread.
     pub fn wait(&self, timeout: Duration) -> bool {
-        detect::wait_for_exit(&self.pids, timeout)
+        let until = Instant::now() + timeout;
+        let none_starts = self.dir.as_ref().is_none_or(|dir| start::wait_for_starts_in(dir, timeout));
+        detect::wait_for_exit(&self.pids, until.saturating_duration_since(Instant::now())) && none_starts
     }
 }
 
@@ -153,6 +161,9 @@ pub struct Core {
     scratch: HashMap<PaneId, TerminalHandle>,
     next_scratch: i64,
     autosave: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
+    /// Threads that write what sessions were told to do (see
+    /// [`agent::key::Task`]), which quitting waits for.
+    keeping: Vec<JoinHandle<()>>,
     /// Keeps the record of what takes up the computer (see [`resources`]).
     resources: Option<(mpsc::Sender<()>, JoinHandle<()>)>,
     /// Names this Terminal Rooster to the programs in its terminals (see
@@ -261,6 +272,7 @@ impl Core {
             scratch: HashMap::new(),
             next_scratch: 1,
             autosave: Some((stop_tx, autosave)),
+            keeping: Vec::new(),
             resources,
             instance,
             data_dir,
@@ -476,17 +488,21 @@ impl Core {
         self.sync_resume(pane);
     }
 
-    /// What a pane types once its program starts again (see [`Core::resume_line`]),
-    /// for a remote host to work out.
-    fn remote_resume(&self, pane: PaneId) -> Resume {
-        let p = self.state.pane(pane);
-        Resume { agent: p.and_then(|p| p.agent.clone()), command: p.and_then(|p| p.resume_command.clone()) }
+    /// Tells a terminal that the user changed what it resumes: one whose
+    /// program is only being started does as they say now.
+    fn change_resume(&self, pane: PaneId) {
+        self.sync_resume(pane);
+        if let (Some(h), Some(p)) = (self.terminal(pane), self.state.pane(pane)) {
+            h.change_resume(Some(start::remote_resume(p)).filter(|r| *r != Default::default()));
+        }
     }
 
     /// Tells a remote terminal what it types should it start anew there.
     fn sync_resume(&self, pane: PaneId) {
-        if let Some(h) = self.terminal(pane).filter(|h| h.remote().is_some()) {
-            h.set_resume(self.remote_resume(pane));
+        if let Some(h) = self.terminal(pane).filter(|h| h.remote().is_some())
+            && let Some(p) = self.state.pane(pane)
+        {
+            h.set_resume(start::remote_resume(p));
         }
     }
 
@@ -508,25 +524,32 @@ impl Core {
         found
     }
 
-    /// The command that would install `kind` in `pane`'s terminal, when the
-    /// agent isn't installed and can be installed from that terminal's shell
-    /// (not from WSL, say): show it before [`Command::InstallAgent`]. `None`:
-    /// start the agent with [`Command::StartAgent`].
-    pub fn agent_install_command(&self, pane: PaneId, kind: AgentKind) -> Option<String> {
-        if let Some(host) = self.remote_of(pane) {
-            // Whether it is installed there, asked briefly (this is called
-            // on the GUI thread) and only of a connected host: when that
-            // can't be told, the agent is started as it is.
-            let installed: bool = host.call_if_up(Request::AgentInstalled(kind), Duration::from_secs(5))?;
-            let shell = self.remote_install_shell(pane, &host)?;
-            return (!installed).then(|| agent::install::install_command(kind, shell.windows));
+    /// Finds the command that would install `kind` in `pane`'s terminal, when
+    /// the agent isn't installed and can be installed from that terminal's
+    /// shell (not from WSL, say): show it before [`Command::InstallAgent`].
+    /// `None`: start the agent with [`Command::StartAgent`]. What this
+    /// returns looks through the folders programs are in, or asks the
+    /// terminal's host: run it off the GUI thread.
+    pub fn agent_install_check(
+        &self,
+        pane: PaneId,
+        kind: AgentKind,
+    ) -> impl FnOnce() -> Option<String> + Send + 'static {
+        let host = self.remote_of(pane);
+        let shell = match &host {
+            Some(host) => self.remote_install_shell(pane, host),
+            None => self.pane_shell(pane).as_ref().and_then(agent::install::InstallShell::of),
+        };
+        move || {
+            let shell = shell?;
+            let installed = match host {
+                // Only of a connected host: when it can't be told, the agent
+                // is started as it is.
+                Some(host) => host.call_if_up(Request::AgentInstalled(kind), Duration::from_secs(5))?,
+                None => agent::install::is_installed(kind, &std::env::var_os("PATH").unwrap_or_default()),
+            };
+            (!installed).then(|| agent::install::install_command(kind, shell.windows))
         }
-        let shell = agent::install::InstallShell::of(&self.pane_shell(pane)?)?;
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        if agent::install::is_installed(kind, &path) {
-            return None;
-        }
-        Some(agent::install::install_command(kind, shell.windows))
     }
 
     /// Leaves a directory that is about to be deleted, such as a git worktree.
@@ -569,11 +592,18 @@ impl Core {
         idle.extend(
             remote_strays.iter().copied().filter(|p| self.terminal(*p).is_some_and(|h| h.activity().is_idle())),
         );
+        // Those whose program isn't there yet, unless another can as well be
+        // started instead.
+        let starting = strays.iter().copied().filter(|p| {
+            shell_of(p).is_none()
+                && self.terminal(*p).is_some_and(|h| h.remote().is_none() && h.is_running() && !h.starts_blank())
+        });
         let busy: Vec<PaneId> = running_strays
             .iter()
             .map(|(p, _)| *p)
             .chain(remote_strays.iter().copied())
             .filter(|p| !idle.contains(p) || s.pane(*p).is_some_and(|p| p.agent.is_some()))
+            .chain(starting)
             .collect();
         stopped.extend(running_strays.iter().filter(|(p, _)| !busy.contains(p)).map(|(_, pid)| *pid));
         let pids = detect::process_trees(&stopped);
@@ -605,7 +635,7 @@ impl Core {
             tracing::warn!(error = %e, "could not leave a folder being removed");
         }
         tracing::info!(dir = %dir.display(), closed = closed.len(), busy = busy.len(), "left a directory");
-        LeftDir { closed, busy, pids }
+        LeftDir { closed, busy, pids, dir: host.is_none().then(|| dir.to_path_buf()) }
     }
 
     /// Shows, in each project showing one of the tabs `closing`, the nearest
@@ -884,6 +914,9 @@ impl Core {
                 let shells: Vec<(PaneId, u32)> =
                     running.iter().filter_map(|(p, h)| Some((*p, h.shell_pid()?))).collect();
                 let mut idle = detect::idle_shells(&shells);
+                // Nothing is lost with one that is only being started, unless
+                // it resumes something or shows what a helper kept running.
+                idle.extend(running.iter().filter(|(_, h)| h.starts_blank()).map(|(p, _)| *p));
                 // A remote one as its host's last scan saw it.
                 idle.extend(
                     running.iter().filter(|(_, h)| h.remote().is_some() && h.activity().is_idle()).map(|(p, _)| *p),
@@ -1065,7 +1098,7 @@ impl Core {
                 let p = self.state.panes.get_mut(&pane).ok_or(Error::NotFound("pane"))?;
                 p.resume_command = command.map(|c| c.trim().to_owned()).filter(|c| !c.is_empty());
                 ops.push(StoreOp::UpsertPane(p.clone()));
-                self.sync_resume(pane);
+                self.change_resume(pane);
                 Ok(Outcome::None)
             }
             C::StartAgent { pane, kind, args } => self.start_agent(pane, kind, args, false, ops),
@@ -1078,7 +1111,7 @@ impl Core {
                 if let Some(h) = self.terminal(pane) {
                     h.set_agent(None);
                 }
-                self.sync_resume(pane);
+                self.change_resume(pane);
                 Ok(Outcome::None)
             }
             C::SetKeepRunning { pane, on } => {
@@ -1104,7 +1137,9 @@ impl Core {
                 } else if let Some(handle) = self.terminal(pane) {
                     // Shown elsewhere, the helper isn't this process's to end.
                     if handle.is_shown_elsewhere() {
-                        self.end_helper(pane);
+                        // Before its terminal starts anew, with a helper of its own.
+                        let file = host::proto::conn_file(&self.data_dir, pane);
+                        handle.later(move |_| end_helper_of(pane, &file));
                     }
                     let notice = if on {
                         "─── keeps running when Terminal Rooster quits ───"
@@ -1618,12 +1653,12 @@ impl Core {
         let had_agent = self.state.pane(pane).is_some_and(|p| p.agent.is_some());
         // What a command printed is worth showing, one line as much as more.
         let runs = self.state.pane(pane).is_some_and(|p| p.run.is_some());
-        if restored
-            && !had_agent
-            && let Some((data, _)) = self.store.load_scrollback(pane)
-            && (runs || !session::just_a_prompt(&data))
-        {
-            handle.replay(&session::without_restore_banners(&data));
+        if restored && !had_agent {
+            let saved = self.store.reader();
+            handle.restore(move || {
+                let (data, _) = saved.load_scrollback(pane)?;
+                (runs || !session::just_a_prompt(&data)).then(|| session::without_restore_banners(&data))
+            });
         }
         // A command isn't run again on its own (it may build and install
         // something): what it printed shows, and it waits to be run.
@@ -1636,138 +1671,62 @@ impl Core {
         handle.set_agent(self.state.pane(pane).and_then(|p| p.agent.as_ref()).map(|a| a.kind));
         if let Some(host) = self.remote_of(pane) {
             // Before it is listed, so no scan takes its shell for one here.
-            handle.set_remote(host.clone());
-            self.bg.sessions.lock().unwrap().insert(pane, handle.clone());
-            // One that keeps running is shown as it is, if its helper runs on
-            // there. Others start anew, as here: one left running there (as
-            // Terminal Rooster quit or crashed without reaching the host) ends.
-            let keeps = self.state.pane(pane).is_some_and(|p| p.keep_running);
-            let mode = if restored && keeps { OpenMode::ExistingOrNew } else { OpenMode::New };
-            self.attach_remote(pane, &handle, host, mode, restored);
-            return handle;
+            handle.set_remote(host);
         }
         self.bg.sessions.lock().unwrap().insert(pane, handle.clone());
-        // A helper that kept the terminal running while TerminalRooster was closed.
-        let running = self
-            .state
-            .pane(pane)
-            .is_some_and(|p| p.keep_running)
-            .then(|| host::proto::conn_file(&self.data_dir, pane))
-            .and_then(|file| host::proto::read_conn(&file).map(|info| (file, info)));
-        match running {
-            Some(existing) => self.attach_running(pane, &handle, existing, restored),
-            None => self.start_process(pane, &handle, restored, None),
-        }
+        // Here a helper is looked for even if this isn't a restart: it may
+        // run from before its terminal was last switched over.
+        let existing = restored || handle.remote().is_none();
+        self.launch(pane, &handle, How { resume: restored, existing, notice: None });
         handle
     }
 
-    /// Shows a remote pane's terminal: its program runs on the host, under
-    /// a helper found there (`mode`) or started. `resume`: a new one types
-    /// the pane's resume command, as in [`Core::start_process`].
-    fn attach_remote(&self, pane: PaneId, handle: &TerminalHandle, host: RemoteHost, mode: OpenMode, resume: bool) {
-        let Some(record) = self.state.pane(pane) else { return };
-        let Some(tab) = self.state.tab(record.tab) else { return };
-        let Some(project) = self.state.project(tab.project) else { return };
-        // Without this computer's `PATH`: the host adds to its own.
-        let mut env = base_env_with(|k| std::env::var_os(k).is_some());
-        env.insert("TERMINALROOSTER_PANE_ID".to_owned(), pane.to_string());
-        env.insert("TERMINALROOSTER_PROJECT".to_owned(), project.name.clone());
-        let settings = &self.state.settings;
-        let preload = handle
-            .snapshot(settings.saved_scrollback_lines)
-            .filter(|d| !d.is_empty())
-            .map(|d| String::from_utf8_lossy(&d).into_owned());
-        let start = StartSpec {
-            shell: project.shell.clone(),
-            // Where the shell last was, else the session's folder.
-            cwd: record.cwd.iter().cloned().chain([self.state.tab_working_dir(tab)]).collect(),
-            env,
-            shell_integration: settings.shell_integration,
-            scrollback_lines: settings.scrollback_lines,
-            preload,
-            resume: if resume { self.remote_resume(pane) } else { Resume::default() },
-        };
-        tracing::info!(%pane, host = host.name(), ?mode, resume, "showing a remote terminal");
-        handle.set_resume(self.remote_resume(pane));
-        let open = OpenTerminal { pane, mode, size: handle.size(), start };
-        handle.attach_remote(RemotePlan { host, open, preload_lines: settings.saved_scrollback_lines });
-    }
-
-    /// Whether the pane's program runs under a helper of its own (see [`host`]).
-    fn keeps_running(&self, pane: PaneId) -> bool {
-        self.host.is_some() && self.state.pane(pane).is_some_and(|p| p.keep_running)
-    }
-
-    /// Shows a terminal that a helper kept running, or starts it anew should
-    /// the helper be gone. `restored`: as in [`Core::start_process`].
-    fn attach_running(
-        &mut self,
-        pane: PaneId,
-        handle: &TerminalHandle,
-        existing: (PathBuf, host::proto::ConnInfo),
-        restored: bool,
-    ) {
-        tracing::info!(%pane, helper = existing.1.pid, "showing a terminal that kept running");
-        let line = if restored { self.resume_line(pane) } else { None };
-        let start = self.process_spec(pane, handle).and_then(|spec| self.new_host(pane, &spec, handle, line));
-        handle.attach_host(HostPlan { existing: Some(existing), steal: false, start });
-    }
-
-    /// How to start a helper for the pane's program, if it keeps running when
-    /// TerminalRooster quits. What the terminal shows now stays above the
-    /// program's output; `then_type` is typed once the program runs.
-    fn new_host(
-        &self,
-        pane: PaneId,
-        spec: &SpawnSpec,
-        handle: &TerminalHandle,
-        then_type: Option<String>,
-    ) -> Option<NewHost> {
-        if !self.keeps_running(pane) {
-            return None;
-        }
-        let command = self.host.clone()?;
-        let dir = host::proto::hosts_dir(&self.data_dir);
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            tracing::warn!(error = %e, dir = %dir.display(), "no folder for terminal helpers; the terminal won't keep running");
-            return None;
-        }
-        let preload = handle
-            .snapshot(self.state.settings.saved_scrollback_lines)
-            .filter(|d| !d.is_empty())
-            .map(|d| String::from_utf8_lossy(&d).into_owned());
-        Some(NewHost {
-            command,
-            cwd: dir,
-            asks_key: then_type.is_some() && self.asks_key(pane),
-            then_type,
-            spec: host::proto::Spec {
-                pane,
-                conn_file: host::proto::conn_file(&self.data_dir, pane),
-                token: host::proto::new_token(),
-                program: spec.shell.program.clone(),
-                args: spec.shell.args.clone(),
-                cwd: spec.cwd.clone(),
-                env: spec.env.clone(),
-                size: handle.size(),
-                scrollback_lines: self.state.settings.scrollback_lines,
-                preload,
-            },
+    /// What it takes to start a pane's program (see [`Starter`]).
+    fn starter(&self, pane: PaneId) -> Option<Starter> {
+        let record = self.state.pane(pane)?;
+        let tab = self.state.tab(record.tab)?;
+        Some(Starter {
+            pane: record.clone(),
+            project: self.state.project(tab.project)?.clone(),
+            dir: self.state.tab_working_dir(tab),
+            settings: self.state.settings.clone(),
+            data_dir: self.data_dir.clone(),
+            instance: self.instance.clone(),
+            homes: self.homes.clone(),
+            host: self.host.clone(),
+            integration: self.integration.clone(),
         })
+    }
+
+    /// Has the pane's program start, in place of what runs in its terminal,
+    /// on the terminal's own thread: it waits for the disk.
+    fn launch(&mut self, pane: PaneId, handle: &TerminalHandle, how: How) {
+        let Some(starter) = self.starter(pane) else { return };
+        // What ran stops first: what it still sent would land below the
+        // notice, or over it.
+        handle.shutdown();
+        let start_as = starter.start_as(&how);
+        if let Some(host) = handle.remote().cloned() {
+            handle.set_resume(start::remote_resume(&starter.pane));
+            handle.start(start_as, move |start| starter.start_there(start, how, host));
+            return;
+        }
+        let live = starter.pane.run.as_ref().map(|run| {
+            handle.set_worth_saving();
+            self.runs.start(run, handle, self.bg.events.clone())
+        });
+        let follows = live.clone();
+        let run = handle.start(start_as, move |start| starter.start_here(start, how, follows));
+        if let Some(live) = live {
+            live.started(Some(run));
+        }
     }
 
     /// Ends the helper of a pane, if one runs, whether this process shows
     /// its terminal or not (it may be shown elsewhere, or not shown yet).
     fn end_helper(&self, pane: PaneId) {
         let file = host::proto::conn_file(&self.data_dir, pane);
-        let Some(info) = host::proto::read_conn(&file) else { return };
-        tracing::info!(%pane, helper = info.pid, "ending the terminal's helper");
-        std::thread::spawn(move || {
-            if let Err(e) = host::client::end(&info) {
-                tracing::debug!(%pane, error = %e, "could not end the terminal's helper (gone already?)");
-                host::proto::remove_conn_of(&file, info.pid);
-            }
-        });
+        std::thread::spawn(move || end_helper_of(pane, &file));
     }
 
     /// How helper processes are started, if they can be.
@@ -1784,9 +1743,14 @@ impl Core {
             return;
         }
         let file = host::proto::conn_file(&self.data_dir, pane);
-        let existing = host::proto::read_conn(&file).map(|info| (file, info));
-        tracing::info!(%pane, found = existing.is_some(), "bringing a terminal back");
-        handle.attach_host(HostPlan { existing, steal: true, start: None });
+        let start_as = StartAs { reattaches: true, ..StartAs::default() };
+        handle.start(start_as, move |start| {
+            let existing = host::proto::read_conn(&file).map(|info| (file.clone(), info));
+            tracing::info!(%pane, found = existing.is_some(), "bringing a terminal back");
+            if !start.attach_host(HostPlan { existing, steal: true, start: None }) {
+                start::end_if_closed(start, pane, &file);
+            }
+        });
     }
 
     /// Ends the helpers of terminals that no longer keep running (their
@@ -1822,6 +1786,12 @@ impl Core {
     ) -> Result<Outcome> {
         self.state.pane(pane).ok_or(Error::NotFound("pane"))?;
         let handle = self.ensure_session(pane, GridSize::default());
+        if handle.may_reattach() {
+            // It would be typed into whatever runs there.
+            return Err(Error::Invalid(
+                "this terminal may still be running something, which isn't shown yet; try again in a moment".into(),
+            ));
+        }
         // A shell that asks for an API key would take the line for that.
         let asks = handle.asks_for_key();
         let fresh = asks || !handle.is_running();
@@ -1841,7 +1811,7 @@ impl Core {
         if fresh {
             handle.type_soon(line)
         } else {
-            handle.write(format!("{line}\r"))
+            handle.type_line(&line)
         }
         handle.set_agent(Some(kind));
         let p = self.state.panes.get_mut(&pane).expect("checked");
@@ -1866,9 +1836,10 @@ impl Core {
         let args = agent::key::mythos_args(permission);
         let session = AgentSession { asks_key: true, ..AgentSession::new(AgentKind::Claude, args) };
         tracing::info!(%pane, ?permission, session = ?session.session_id, "starting Mythos");
-        let file = session.session_id.as_deref().map(|id| agent::key::keep_task(&self.data_dir, id, task));
-        let file = file.transpose()?.flatten();
-        let line = self.ask_line(pane, &session.launch_command(), file.as_deref()).ok_or_else(|| {
+        let task = session.session_id.as_deref().and_then(|id| agent::key::Task::new(&self.data_dir, id, task));
+        let starter = self.starter(pane).ok_or(Error::NotFound("pane"))?;
+        let file = task.as_ref().map(|t| t.file.as_path());
+        let line = starter.ask_line(&session.launch_command(), file).ok_or_else(|| {
             Error::Invalid("this project's shell can't ask for an API key; use bash or PowerShell".into())
         })?;
         let handle = self.ensure_session(pane, GridSize::default());
@@ -1877,24 +1848,34 @@ impl Core {
         }
         // Its session was made for it, so the shell has only just started.
         handle.expect_key_question();
-        handle.type_soon(line);
+        let run = handle.run_id();
+        // Kept at once: quitting waits for that, not for the terminal.
+        let (kept, hears) = mpsc::channel();
+        self.keeping.retain(|thread| !thread.is_finished());
+        self.keeping.push(std::thread::spawn(move || {
+            let _ = kept.send(task.map_or(Ok(()), |t| t.keep()));
+        }));
+        let events = self.bg.events.clone();
+        handle.later(move |terminal| {
+            let kept = hears.recv().unwrap_or_else(|_| Err(std::io::Error::other("saving it stopped")));
+            // Not into what was started in its place meanwhile.
+            let Some(run) = run.filter(|_| terminal.run_id() == run) else { return };
+            match kept {
+                Ok(()) => terminal.type_soon_into(run, line),
+                Err(e) => {
+                    tracing::warn!(%pane, error = %e, "could not keep a session's task");
+                    terminal.expect_no_key_question();
+                    terminal.print_notice(&format!("could not save the task, so Claude Code isn't started: {e}"));
+                    // Nor is it to be started again without its task.
+                    let _ = events.try_send(Event::AgentObserved { pane, agent: None });
+                }
+            }
+        });
         handle.set_agent(Some(AgentKind::Claude));
         let p = self.state.panes.get_mut(&pane).expect("checked");
         p.agent = Some(session);
         ops.push(StoreOp::UpsertPane(p.clone()));
         Ok(Outcome::None)
-    }
-
-    /// The line that has the pane's shell ask for an API key and then run
-    /// `launch` (see [`agent::key::KeyShell::ask`]); `None` if it can't.
-    fn ask_line(&self, pane: PaneId, launch: &str, task: Option<&std::path::Path>) -> Option<String> {
-        let shell = self.key_shell(self.state.tab(self.state.pane(pane)?.tab)?.project)?;
-        Some(shell.ask(launch, self.integration.as_ref()?, task))
-    }
-
-    /// Whether the pane's agent gets an API key its terminal asks for.
-    fn asks_key(&self, pane: PaneId) -> bool {
-        self.state.pane(pane).and_then(|p| p.agent.as_ref()).is_some_and(|a| a.asks_key)
     }
 
     /// How the shell of a project's terminals asks for an API key; `None`
@@ -1927,37 +1908,7 @@ impl Core {
 
     /// The shell `pane`'s terminal starts.
     fn pane_shell(&self, pane: PaneId) -> Option<session::shell::ShellCommand> {
-        let tab = self.state.tab(self.state.pane(pane)?.tab)?;
-        let project = self.state.project(tab.project)?;
-        Some(session::shell::resolve(project.shell.as_deref(), self.state.settings.default_shell.as_deref()))
-    }
-
-    fn spawn_spec(&self, pane: PaneId) -> Option<SpawnSpec> {
-        let record = self.state.pane(pane)?;
-        let tab = self.state.tab(record.tab)?;
-        let project = self.state.project(tab.project)?;
-        let mut shell = self.pane_shell(pane)?;
-        if let Some(spec) = &record.run {
-            let launch = run::launch(&spec.invocation, &shell);
-            let mut env = base_env();
-            env.insert(resources::PANE_ENV.to_owned(), pane.to_string());
-            env.insert(resources::INSTANCE_ENV.to_owned(), self.instance.clone());
-            env.insert("TERMINALROOSTER_PROJECT".to_owned(), project.name.clone());
-            env.extend(spec.env.iter().cloned());
-            return Some(SpawnSpec { shell: launch.command, cwd: spec.cwd.clone(), env, raw_args: launch.raw_args });
-        }
-        // Where the shell last was, unless that directory is gone.
-        let cwd = record.cwd.clone().filter(|d| d.is_dir()).unwrap_or_else(|| self.state.tab_working_dir(tab));
-        let mut env = base_env();
-        env.insert(resources::PANE_ENV.to_owned(), pane.to_string());
-        env.insert(resources::INSTANCE_ENV.to_owned(), self.instance.clone());
-        env.insert("TERMINALROOSTER_PROJECT".to_owned(), project.name.clone());
-        if self.state.settings.shell_integration
-            && let Some(dir) = &self.integration
-        {
-            session::integration::apply(&mut shell, &mut env, dir, pane);
-        }
-        Some(SpawnSpec { shell, cwd, env, raw_args: false })
+        Some(self.starter(pane)?.shell())
     }
 
     /// Opens a terminal that belongs to no project: it is not saved, not
@@ -1972,13 +1923,9 @@ impl Core {
             env: base_env(),
             raw_args: false,
         };
-        match handle.spawn(&spec) {
-            Ok(()) => {
-                if let Some(command) = command {
-                    handle.type_soon(command.to_owned());
-                }
-            }
-            Err(e) => handle.print_notice(&format!("failed to start {}: {e}", spec.shell.program)),
+        handle.start(StartAs::default(), move |start| start::start_or_say(start, &spec, None));
+        if let Some(command) = command {
+            handle.type_soon(command.to_owned());
         }
         self.scratch.insert(pane, handle.clone());
         handle
@@ -1987,22 +1934,24 @@ impl Core {
     /// Runs `command` itself, without a shell, in a terminal that belongs to
     /// no project (as [`Core::open_scratch_terminal`] does), with `env` added
     /// to the usual environment. Programs such as an editor end the terminal
-    /// when they quit: [`Event::ProcessExited`] says so, and then the terminal
-    /// is closed with [`Core::close_scratch_terminal`].
+    /// when they quit: [`Event::ProcessExited`] says so (with no exit code for
+    /// one that couldn't be started), and then the terminal is closed with
+    /// [`Core::close_scratch_terminal`].
     pub fn open_program_terminal(
         &mut self,
         cwd: &std::path::Path,
         command: session::shell::ShellCommand,
         env: Vec<(String, String)>,
         size: GridSize,
-    ) -> Result<TerminalHandle> {
+    ) -> TerminalHandle {
         let handle = self.new_scratch(size);
         let mut all = base_env();
         all.extend(env);
         tracing::info!(pane = %handle.pane(), program = %command.program, cwd = %cwd.display(), "starting program");
-        handle.spawn(&SpawnSpec { shell: command, cwd: cwd.to_path_buf(), env: all, raw_args: false })?;
+        let spec = SpawnSpec { shell: command, cwd: cwd.to_path_buf(), env: all, raw_args: false };
+        handle.start(StartAs::default(), move |start| start::start_or_say(start, &spec, None));
         self.scratch.insert(handle.pane(), handle.clone());
-        Ok(handle)
+        handle
     }
 
     /// A terminal for [`Core::open_scratch_terminal`] and the like, with nothing running yet.
@@ -2030,107 +1979,7 @@ impl Core {
     /// `resume`: types the pane's resume command (its agent's, say) once
     /// the shell runs. `notice`: printed first, below what ran before.
     fn start_process(&mut self, pane: PaneId, handle: &TerminalHandle, resume: bool, notice: Option<&str>) {
-        if let Some(host) = handle.remote().cloned() {
-            // Ends the program there, then starts it anew.
-            handle.shutdown();
-            if let Some(notice) = notice {
-                handle.print_notice(notice);
-            }
-            self.attach_remote(pane, handle, host, OpenMode::New, resume);
-            return;
-        }
-        let run = self.state.pane(pane).and_then(|p| p.run.clone());
-        if let Some(run) = &run
-            && !run.cwd.is_dir()
-        {
-            // Not somewhere else: the command was made for its folder.
-            handle.print_notice(&format!("─── {} doesn't exist ───", run.cwd.display()));
-            return;
-        }
-        let Some(spec) = self.process_spec(pane, handle) else { return };
-        if let Some(notice) = notice {
-            // The program it replaces stops first: what it still sent would
-            // land below the notice, or over it.
-            handle.shutdown();
-            handle.print_notice(notice);
-        }
-        if let Some(run) = run {
-            self.runs.start(&run, handle, self.bg.events.clone());
-            tracing::info!(%pane, key = %run.key, program = %spec.shell.program, cwd = %spec.cwd.display(), "running a command");
-            handle.set_worth_saving();
-            if let Err(e) = handle.spawn(&spec) {
-                tracing::error!(%pane, program = %spec.shell.program, error = %e, "failed to run a command");
-                handle.print_notice(&format!("failed to start {}: {e}", spec.shell.program));
-            }
-            if let Some(live) = self.runs.get(pane) {
-                live.started(handle.run_id());
-            }
-            return;
-        }
-        let line = if resume { self.resume_line(pane) } else { None };
-        if let Some(new) = self.new_host(pane, &spec, handle, line.clone()) {
-            tracing::info!(%pane, shell = %spec.shell.program, cwd = %spec.cwd.display(), resume, "starting shell under a helper");
-            handle.shutdown();
-            handle.attach_host(HostPlan { existing: None, steal: false, start: Some(new) });
-            return;
-        }
-        tracing::info!(%pane, shell = %spec.shell.program, cwd = %spec.cwd.display(), resume, "starting shell");
-        if let Err(e) = handle.spawn(&spec) {
-            tracing::error!(%pane, shell = %spec.shell.program, error = %e, "failed to start shell");
-            handle.print_notice(&format!("failed to start {}: {e}", spec.shell.program));
-            return;
-        }
-        if let Some(line) = line {
-            tracing::debug!(%pane, command = %line, "typing resume command");
-            if self.asks_key(pane) {
-                handle.expect_key_question();
-            }
-            handle.type_soon(line);
-        }
-    }
-
-    /// What to run in the pane, in a directory that exists.
-    fn process_spec(&self, pane: PaneId, handle: &TerminalHandle) -> Option<SpawnSpec> {
-        let mut spec = self.spawn_spec(pane)?;
-        if !spec.cwd.is_dir() {
-            let fallback = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default();
-            handle.print_notice(&format!(
-                "working directory {} does not exist; starting in {}",
-                spec.cwd.display(),
-                fallback.display()
-            ));
-            spec.cwd = fallback;
-        }
-        Some(spec)
-    }
-
-    /// What to type into a restored terminal: the agent's exact session when it
-    /// is saved on disk, a fresh start of the agent when it is not (the session
-    /// never got a message), else the pane's own resume command.
-    fn resume_line(&self, pane: PaneId) -> Option<String> {
-        let p = self.state.pane(pane)?;
-        match &p.agent {
-            Some(a) => {
-                let id = a.session_id.as_deref();
-                if a.asks_key {
-                    // Never without its key, should the shell have changed to
-                    // one that can't ask: that would be the user's login.
-                    // Under its own id, which tells it from a Claude Code the
-                    // user starts here themselves (see `Core::record_agent`).
-                    let (line, task) = if id.is_some_and(|id| self.homes.claude_has_saved(id)) {
-                        (a.resume_command()?, None)
-                    } else {
-                        (a.launch_command(), id.and_then(|id| agent::key::task_file(&self.data_dir, id)))
-                    };
-                    return self.ask_line(pane, &line, task.as_deref());
-                }
-                Some(match id {
-                    Some(id) if self.homes.session_exists(a.kind, id) => a.resume_command()?,
-                    _ => AgentSession { session_id: None, ..a.clone() }.launch_command(),
-                })
-            }
-            None => p.resume_command.clone(),
-        }
+        self.launch(pane, handle, How { resume, existing: false, notice: notice.map(str::to_owned) });
     }
 
     fn stop_session(&mut self, pane: PaneId) {
@@ -2177,6 +2026,9 @@ impl Core {
             self.record_agent(pane, agent.as_ref());
         }
         codex_hook::set_running(&self.data_dir, false);
+        for thread in self.keeping.drain(..) {
+            let _ = thread.join();
+        }
         self.bg.save_dirty(true);
         self.store.flush();
         // Terminals under helpers run on; the next start shows them again.
@@ -2221,6 +2073,16 @@ const PTY_CLOSE_WAIT: Duration = Duration::from_secs(7);
 impl Drop for Core {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+/// Ends the helper whose connection `file` holds, if there is one.
+fn end_helper_of(pane: PaneId, file: &std::path::Path) {
+    let Some(info) = host::proto::read_conn(file) else { return };
+    tracing::info!(%pane, helper = info.pid, "ending the terminal's helper");
+    if let Err(e) = host::client::end(&info) {
+        tracing::debug!(%pane, error = %e, "could not end the terminal's helper (gone already?)");
+        host::proto::remove_conn_of(file, info.pid);
     }
 }
 

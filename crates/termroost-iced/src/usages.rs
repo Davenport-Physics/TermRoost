@@ -180,12 +180,11 @@ impl App {
         }
     }
 
-    /// A file for a Neovim about to start to write its usages to.
+    /// A file for a Neovim about to start to write its usages to. Its folder
+    /// may have to be made.
     pub(crate) fn new_usages_file(&mut self) -> Option<PathBuf> {
         self.usages_files += 1;
-        let file = usages::file(self.usages_files)?;
-        std::fs::create_dir_all(file.parent()?).ok()?;
-        Some(file)
+        usages::file(self.usages_files)
     }
 
     /// Removes the files Neovims wrote their usages to: an earlier run's
@@ -200,8 +199,8 @@ impl App {
     /// them to.
     pub(crate) fn forget_usages(&mut self, doc: DocId, file: Option<&Path>) {
         self.usages.retain(|_, listed| !matches!(listed.by, By::Neovim(by) if by == doc));
-        if let Some(file) = file {
-            let _ = std::fs::remove_file(file);
+        if let Some(file) = file.map(Path::to_path_buf) {
+            std::thread::spawn(move || std::fs::remove_file(file));
         }
     }
 
@@ -235,12 +234,8 @@ impl App {
                 for listed in self.usages.values_mut() {
                     listed.below &= view == View::List;
                 }
-                // The Neovims that run take it from their next `grr` on. A
-                // test's app would write the settings of the user's own.
-                #[cfg(not(test))]
-                if let Err(e) = termroost_core::lsp::nvim::write_settings(self.nvim_settings()) {
-                    tracing::warn!(error = %e, "could not write the settings of Terminal Rooster's Neovim setup");
-                }
+                // The Neovims that run take it from their next `grr` on.
+                self.sync_nvim_setup();
             }
             UsagesMsg::Read(doc, Ok(usages)) => {
                 let Some((tab, file)) = self.doc(doc) else { return Task::none() };

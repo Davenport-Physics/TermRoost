@@ -95,7 +95,8 @@ mod tests {
         let file = proto::conn_file(dir.path(), pane);
 
         let here = handle(pane);
-        here.attach_host(HostPlan { existing: Some((file.clone(), info.clone())), steal: false, start: None });
+        let plan = HostPlan { existing: Some((file.clone(), info.clone())), steal: false, start: None };
+        here.start(Default::default(), move |start| assert!(start.attach_host(plan)));
         wait("the program's output here", || text(&here).contains("ready-1"));
         assert!(!here.is_shown_elsewhere());
         // An idle connection stays (the helper's wait for a hello is over).
@@ -162,7 +163,8 @@ mod tests {
         let info = start_helper(dir.path(), pane, program, args);
         let file = proto::conn_file(dir.path(), pane);
         let (here, events) = handle_with_events(pane);
-        here.attach_host(HostPlan { existing: Some((file.clone(), info.clone())), steal: false, start: None });
+        let plan = HostPlan { existing: Some((file.clone(), info.clone())), steal: false, start: None };
+        here.start(Default::default(), move |start| assert!(start.attach_host(plan)));
         wait("the program's output here", || text(&here).contains("ready-1"));
 
         // It goes there while another window shows it.

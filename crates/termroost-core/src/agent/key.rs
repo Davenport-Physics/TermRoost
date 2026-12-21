@@ -158,18 +158,26 @@ pub(crate) fn task_file(data_dir: &Path, id: &str) -> Option<PathBuf> {
     Some(data_dir.join(TASKS_DIR).join(format!("{id}.txt"))).filter(|f| f.is_file())
 }
 
-/// Keeps the task of the session `id`; returns its file, or `None` for a
-/// task that says nothing.
-pub(crate) fn keep_task(data_dir: &Path, id: &str, task: &str) -> std::io::Result<Option<PathBuf>> {
-    let task = plain_text(task);
-    if task.is_empty() {
-        return Ok(None);
+/// The task of a session that asks for a key, to keep in a file.
+pub(crate) struct Task {
+    pub file: PathBuf,
+    text: String,
+}
+
+impl Task {
+    /// The task of the session `id`; `None` for one that says nothing.
+    pub fn new(data_dir: &Path, id: &str, task: &str) -> Option<Task> {
+        let text = plain_text(task);
+        (!text.is_empty()).then(|| Task { file: data_dir.join(TASKS_DIR).join(format!("{id}.txt")), text })
     }
-    let dir = data_dir.join(TASKS_DIR);
-    std::fs::create_dir_all(&dir)?;
-    let file = dir.join(format!("{id}.txt"));
-    std::fs::write(&file, task)?;
-    Ok(Some(file))
+
+    /// Writes its file.
+    pub fn keep(self) -> std::io::Result<()> {
+        if let Some(dir) = self.file.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(&self.file, self.text)
+    }
 }
 
 /// Deletes the tasks of sessions that no longer need them.
@@ -236,10 +244,13 @@ mod tests {
     #[test]
     fn tasks_are_kept_until_forgotten() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(keep_task(dir.path(), "none", " \t\n").unwrap(), None);
-        let file = keep_task(dir.path(), "a", "\tit's\r\ntwo\u{7} lines \n").unwrap().unwrap();
+        assert!(Task::new(dir.path(), "none", " \t\n").is_none());
+        let task = Task::new(dir.path(), "a", "\tit's\r\ntwo\u{7} lines \n").unwrap();
+        let file = task.file.clone();
+        assert!(!file.exists(), "not written by itself");
+        task.keep().unwrap();
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "it's\ntwo lines");
-        keep_task(dir.path(), "b", "other").unwrap();
+        Task::new(dir.path(), "b", "other").unwrap().keep().unwrap();
         forget_tasks(dir.path(), |id| id == "a");
         assert_eq!(task_file(dir.path(), "a"), Some(file));
         assert_eq!(task_file(dir.path(), "b"), None);

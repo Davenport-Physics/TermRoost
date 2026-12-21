@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use crate::agent::install::{InstallShell, Syntax};
 use crate::session::shell::ShellCommand;
 
-pub(crate) use live::Runs;
+pub(crate) use live::{Live, Runs};
 pub use live::{ReloadState, RunStatus};
 pub use plan::{Choice, ChoiceOption, Fill, Lister, Options, Plan, Runnable, Source, list, own};
 

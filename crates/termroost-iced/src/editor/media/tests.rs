@@ -73,7 +73,7 @@ fn a_click_in_files_plays_but_a_hidden_tab_does_not() {
     assert_eq!(app.media_mut(id).unwrap().position, Duration::from_millis(500));
 
     app.prefs.editor_command = "missing-termroost-test-editor".into();
-    let _ = app.update_files(FilesMsg::Open(dir.path().join("notes.txt")));
+    crate::run_through(&mut app, Message::Files(FilesMsg::Open(dir.path().join("notes.txt"))));
     assert!(app.error.as_ref().is_some_and(|e| e.contains("missing-termroost-test-editor")));
     assert_eq!(app.shown_doc().unwrap().id, id);
     assert!(app.playback.is_none(), "a failed open leaves the paused song alone");

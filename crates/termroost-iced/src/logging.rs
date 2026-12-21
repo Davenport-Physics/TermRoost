@@ -27,16 +27,28 @@ pub fn log_dir(data_dir: &Path) -> PathBuf {
     data_dir.join("logs")
 }
 
+/// Keeps the threads that write the logs: dropping it writes what is left.
+pub struct Guards {
+    _stderr: WorkerGuard,
+    _file: Option<WorkerGuard>,
+}
+
 /// Installs the global subscriber and a panic hook that logs panics.
-/// Keep the returned guard alive until exit: dropping it flushes the file.
-pub fn init(data_dir: Option<&Path>) -> Option<WorkerGuard> {
+/// Keep the returned guards alive until exit: dropping them flushes the logs.
+///
+/// Threads do the writing. Standard error can be a file or the system's
+/// journal, and either waits for the disk when that is busy, which must not
+/// hold up the window.
+pub fn init(data_dir: Option<&Path>) -> Guards {
     init_as(data_dir, "terminalrooster")
 }
 
 /// As [`init`], logging to files named after `prefix`: each kind of process
 /// writes (and rotates) files of its own.
-pub fn init_as(data_dir: Option<&Path>, prefix: &str) -> Option<WorkerGuard> {
-    let stderr = fmt::layer().with_writer(std::io::stderr).with_filter(filter());
+pub fn init_as(data_dir: Option<&Path>, prefix: &str) -> Guards {
+    // Lines are dropped if nothing reads them: the file has them all.
+    let (writer, stderr_guard) = NonBlockingBuilder::default().lossy(true).finish(std::io::stderr());
+    let stderr = fmt::layer().with_writer(writer).with_filter(filter());
 
     let mut guard = None;
     let file = data_dir.and_then(|dir| {
@@ -71,7 +83,7 @@ pub fn init_as(data_dir: Option<&Path>, prefix: &str) -> Option<WorkerGuard> {
         tracing::error!(%info, %backtrace, "panic");
         default_hook(info);
     }));
-    guard
+    Guards { _stderr: stderr_guard, _file: guard }
 }
 
 /// Logs to standard error only: for this program as Terminal Rooster's

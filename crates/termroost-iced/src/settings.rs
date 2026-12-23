@@ -19,6 +19,7 @@ use termroost_core::session::{bundled_bash, bundled_nvim, nvim_themes};
 
 use crate::app::{App, Message, SettingsState};
 use crate::color_picker;
+use crate::connections::ConnectionsMsg;
 use crate::dialogs::DialogParts;
 use crate::editor::code_theme::{CodeTheme, Page};
 use crate::editor::highlight::Highlighter;
@@ -229,6 +230,7 @@ impl App {
                 self.notifications_section(),
             ),
             ("Integrations", "codex hook mcp server", self.integrations_section()),
+            ("Remote hosts", "ssh connections", self.remote_section()),
             ("Keyboard shortcuts", "keys bindings hotkeys", self.shortcuts_section()),
             ("Folders", "data logs folder", self.folder_buttons(st)),
         ];
@@ -1043,6 +1045,17 @@ impl App {
             rows.push(self.bundled_bash_row(&st.shell_input, &platform));
         }
         settings_card(rows)
+    }
+
+    /// Projects on other computers: the connections.
+    fn remote_section(&self) -> Element<'_, Message> {
+        let count = match self.core.state().connections.len() {
+            0 => "Other computers to make projects on.".to_owned(),
+            1 => "1 connection.".to_owned(),
+            n => format!("{n} connections."),
+        };
+        let open = ui::small("Manage…", theme::button_secondary).on_press(Message::Connections(ConnectionsMsg::Open));
+        settings_card(vec![setting("SSH connections", Some(count), open)])
     }
 
     /// Dropdown of the installed shells, showing the one `input` (or, when it

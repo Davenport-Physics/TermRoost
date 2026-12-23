@@ -13,6 +13,7 @@ mod busy;
 mod close_sessions;
 mod code_map;
 mod color_picker;
+mod connections;
 mod context_menu;
 #[cfg(target_os = "linux")]
 mod desktop_entry;
@@ -48,6 +49,7 @@ mod notify;
 mod on_escape;
 mod panes;
 mod picture_view;
+mod project_form;
 mod recent;
 #[cfg(windows)]
 mod recycle_bin;

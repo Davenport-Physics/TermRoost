@@ -24,6 +24,7 @@ use crate::askpass::{Asks, Prompts};
 use crate::branches::{BranchDelete, BranchesForm, BranchesMsg};
 use crate::code_map::MapMsg;
 use crate::color_picker::{ColorPicker, Hsl};
+use crate::connections::{ConnectionsForm, ConnectionsMsg};
 use crate::dictation::{Dictating, DictationMsg};
 use crate::editor::code_theme::CodeTheme;
 use crate::editor::{DocId, EditorApp, EditorMsg, FileEditor, MenuOf, SessionFiles};
@@ -40,6 +41,7 @@ use crate::meter::{self, Meter, MeterMsg};
 use crate::mythos::{MythosForm, MythosMsg};
 use crate::notes::{Notes, NotesMsg};
 use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, Toast};
+use crate::project_form::{ProjectForm, ProjectMsg};
 use crate::recent::{self, RecentMenu, RecentMsg};
 use crate::remotes::{RemotesForm, RemotesMsg};
 use crate::search::{self, SearchMsg, Searches};
@@ -322,17 +324,10 @@ pub struct Rename {
 
 #[derive(Clone, Debug)]
 pub enum Dialog {
-    Project {
-        editing: Option<ProjectId>,
-        name: String,
-        dir: String,
-        shell: String,
-        /// The SSH host the project is on; empty: this computer.
-        host: String,
-        /// The host is being asked whether the folder is there.
-        checking: bool,
-        error: Option<String>,
-    },
+    /// A new project, or changing one.
+    Project(Box<ProjectForm>),
+    /// The SSH connections, to add, change and remove, and to make projects on.
+    Connections(Box<ConnectionsForm>),
     ConfirmDeleteProject(ProjectId),
     /// Deleting a group's listed projects.
     ConfirmDeleteGroup(GroupId),
@@ -680,17 +675,11 @@ pub enum Message {
     AskDeleteTab(TabId),
     /// Ask before closing every session of a project.
     AskCloseSessions(ProjectId),
-    DialogName(String),
-    DialogDir(String),
-    DialogShell(String),
-    DialogHost(String),
-    /// The project dialog's host said where its folder is, or why not.
-    ProjectChecked(Result<PathBuf, String>),
+    Project(ProjectMsg),
+    Connections(ConnectionsMsg),
     DialogResume(String),
     DialogArgs(String),
     DialogKeepRunning(bool),
-    BrowseDir,
-    DirPicked(Option<PathBuf>),
     DialogSubmit,
     DialogCancel,
     DialogStartAgent(AgentKind),
@@ -983,9 +972,6 @@ pub struct App {
     pub(crate) settings: Option<SettingsState>,
     /// Shells installed on this machine, for the shell pickers.
     pub(crate) shells: Vec<ShellOption>,
-    /// SSH hosts to offer in the project dialog: those of `~/.ssh/config`
-    /// and of the projects.
-    pub(crate) ssh_hosts: Vec<String>,
     pub(crate) bash_install: InstallState,
     pub(crate) nvim_install: InstallState,
     pub(crate) nvim_themes_install: InstallState,
@@ -1165,7 +1151,6 @@ impl App {
             themes_dirty: false,
             settings: None,
             shells: Vec::new(),
-            ssh_hosts: Vec::new(),
             bash_install: InstallState::Idle,
             nvim_install: InstallState::Idle,
             nvim_themes_install: InstallState::Idle,
@@ -1649,6 +1634,7 @@ impl App {
             Message::Usages(msg) => !msg.loggable(),
             Message::Search(msg) => !msg.loggable(),
             Message::Mythos(msg) => !msg.loggable(),
+            Message::Project(msg) => !msg.loggable(),
             _ => false,
         };
         if !quiet {
@@ -1868,6 +1854,10 @@ impl App {
                 {
                     return self.update(Message::Remotes(RemotesMsg::CancelEdit));
                 }
+                // The same for a connection being changed.
+                if matches!(&self.dialog, Some(Dialog::Connections(f)) if f.is_editing()) {
+                    return self.update(Message::Connections(ConnectionsMsg::CancelEdit));
+                }
                 // A note being renamed in the notes popup: stop renaming, not the popup.
                 if matches!(self.dialog, Some(Dialog::Notes)) && self.rename.is_some() {
                     return self.update(Message::RenameCancel);
@@ -2058,33 +2048,10 @@ impl App {
                 return self.focus_active();
             }
 
-            Message::NewProject => {
-                self.ssh_hosts = self.known_ssh_hosts();
-                self.dialog = Some(Dialog::Project {
-                    editing: None,
-                    name: String::new(),
-                    dir: String::new(),
-                    shell: String::new(),
-                    host: String::new(),
-                    checking: false,
-                    error: None,
-                });
-                return operation::focus(DIALOG_FIRST_INPUT);
-            }
-            Message::EditProject(id) => {
-                if let Some(p) = self.core.state().project(id) {
-                    self.dialog = Some(Dialog::Project {
-                        editing: Some(id),
-                        name: p.name.clone(),
-                        dir: p.working_dir.display().to_string(),
-                        shell: p.shell.clone().unwrap_or_default(),
-                        host: p.host.clone().unwrap_or_default(),
-                        checking: false,
-                        error: None,
-                    });
-                    return operation::focus(DIALOG_FIRST_INPUT);
-                }
-            }
+            Message::NewProject => return self.new_project(),
+            Message::EditProject(id) => return self.edit_project(id),
+            Message::Project(m) => return self.update_project_form(m),
+            Message::Connections(m) => return self.update_connections(m),
             Message::OpenSettings => {
                 self.rename = None;
                 self.task_edit = None;
@@ -2418,43 +2385,6 @@ impl App {
             Message::AskDeleteGroup(g) => self.dialog = Some(Dialog::ConfirmDeleteGroup(g)),
             Message::AskDeleteTab(t) => self.dialog = Some(Dialog::ConfirmDeleteTab(t)),
             Message::AskCloseSessions(p) => return self.ask_close_sessions(p),
-            Message::DialogName(v) => {
-                if let Some(Dialog::Project { name, .. }) = &mut self.dialog {
-                    *name = v;
-                }
-            }
-            Message::DialogDir(v) => {
-                if let Some(Dialog::Project { dir, .. }) = &mut self.dialog {
-                    *dir = v;
-                }
-            }
-            Message::DialogShell(v) => {
-                if let Some(Dialog::Project { shell, .. }) = &mut self.dialog {
-                    *shell = v;
-                }
-            }
-            Message::DialogHost(v) => {
-                if let Some(Dialog::Project { host, editing: None, error, .. }) = &mut self.dialog {
-                    *host = v;
-                    *error = None;
-                }
-            }
-            Message::ProjectChecked(result) => {
-                // Unless the dialog was closed meanwhile.
-                if let Some(Dialog::Project { checking, error, .. }) = &mut self.dialog
-                    && std::mem::take(checking)
-                {
-                    match result {
-                        Ok(path) => {
-                            let Some(Dialog::Project { editing, name, shell, host, .. }) = self.dialog.take() else {
-                                return Task::none();
-                            };
-                            return self.save_project(editing, name, path, shell, Some(host));
-                        }
-                        Err(e) => *error = Some(e),
-                    }
-                }
-            }
             Message::DialogResume(v) => {
                 if let Some(Dialog::Pane { resume, .. }) = &mut self.dialog {
                     *resume = v;
@@ -2470,31 +2400,6 @@ impl App {
                     *keep = on;
                 }
             }
-            Message::BrowseDir => {
-                let start = match &self.dialog {
-                    Some(Dialog::Project { dir, .. }) if !dir.is_empty() => Some(PathBuf::from(dir)),
-                    _ => directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()),
-                };
-                return Task::perform(
-                    async move {
-                        let mut dlg = rfd::AsyncFileDialog::new().set_title("Project working directory");
-                        if let Some(start) = start {
-                            dlg = dlg.set_directory(start);
-                        }
-                        dlg.pick_folder().await.map(|h| h.path().to_path_buf())
-                    },
-                    Message::DirPicked,
-                );
-            }
-            Message::DirPicked(path) => {
-                if matches!(&self.dialog, Some(Dialog::Project { host, .. }) if !host.trim().is_empty()) {
-                    return Task::none();
-                }
-                if let (Some(path), Some(Dialog::Project { dir, name, .. })) = (path, &mut self.dialog) {
-                    *dir = path.display().to_string();
-                    fill_name_from_dir(name, dir);
-                }
-            }
             Message::AskPass(prompt) => return self.ask(prompt),
             Message::AskPassInput(input) => self.ask_input(input),
             Message::AskPassAnswer(ok) => return self.answer_ask(ok),
@@ -2508,7 +2413,17 @@ impl App {
                     f.confirming = false;
                     return Task::none();
                 }
-                match &self.dialog {
+                match &mut self.dialog {
+                    // Not picking a folder after all: back to the project.
+                    Some(Dialog::Project(f)) if f.browser.is_some() => {
+                        f.browser = None;
+                        return operation::focus(DIALOG_FIRST_INPUT);
+                    }
+                    // Nor adding a connection for it.
+                    Some(Dialog::Connections(f)) if f.back.is_some() => {
+                        self.dialog = f.back.take().map(|form| Dialog::Project(Box::new(form)));
+                        return operation::focus(DIALOG_FIRST_INPUT);
+                    }
                     // git is making the worktree; the result moves the session.
                     Some(Dialog::Worktree(f)) if f.creating => return Task::none(),
                     Some(Dialog::Mythos(f)) if f.creating() => return Task::none(),
@@ -2872,88 +2787,10 @@ impl App {
         Task::none()
     }
 
-    /// Creates the project of the project dialog, or saves the one edited.
-    /// `host`: the SSH host it is on (empty or `None`: this computer).
-    fn save_project(
-        &mut self,
-        editing: Option<ProjectId>,
-        name: String,
-        path: PathBuf,
-        shell: String,
-        host: Option<String>,
-    ) -> Task<Message> {
-        let shell = Some(shell).filter(|s| !s.trim().is_empty());
-        let host = host.filter(|h| !h.trim().is_empty());
-        match editing {
-            None => {
-                self.dispatch(Command::CreateProject { name, working_dir: path, shell, host });
-                self.after_select()
-            }
-            Some(project) => {
-                self.dispatch(Command::RenameProject { project, name });
-                self.dispatch(Command::SetProjectDir { project, working_dir: path });
-                self.dispatch(Command::SetProjectShell { project, shell });
-                Task::none()
-            }
-        }
-    }
-
-    /// The hosts of `~/.ssh/config`, then those of projects that aren't there.
-    fn known_ssh_hosts(&self) -> Vec<String> {
-        let mut hosts = termroost_core::remote::ssh_config_hosts();
-        for p in &self.core.state().projects {
-            if let Some(h) = &p.host
-                && !hosts.contains(h)
-            {
-                hosts.push(h.clone());
-            }
-        }
-        hosts
-    }
-
     fn submit_dialog(&mut self) -> Task<Message> {
         let Some(dialog) = self.dialog.take() else { return Task::none() };
         match dialog {
-            Dialog::Project { editing, name, dir, shell, host, checking, .. } => {
-                let host = host.trim().to_owned();
-                if checking {
-                    self.dialog = Some(Dialog::Project { editing, name, dir, shell, host, checking, error: None });
-                    return Task::none();
-                }
-                let path = expand_home(dir.trim());
-                let problem = if name.trim().is_empty() {
-                    Some("Give the project a name.".to_owned())
-                } else if dir.trim().is_empty() && host.is_empty() {
-                    Some("Choose a working directory.".to_owned())
-                } else if let Err(e) = (!host.is_empty()).then(|| termroost_core::remote::check_host(&host)).transpose()
-                {
-                    Some(e)
-                } else if host.is_empty() && !path.is_dir() {
-                    Some("That directory does not exist.".to_owned())
-                } else {
-                    None
-                };
-                if let Some(problem) = problem {
-                    self.dialog =
-                        Some(Dialog::Project { editing, name, dir, shell, host, checking, error: Some(problem) });
-                    return Task::none();
-                }
-                if host.is_empty() {
-                    return self.save_project(editing, name, path, shell, None);
-                }
-                // The host says whether the folder is there (`~` is its home there).
-                let machine = self.core.machine(Some(&host));
-                let asked = PathBuf::from(dir.trim());
-                self.dialog = Some(Dialog::Project { editing, name, dir, shell, host, checking: true, error: None });
-                let (tx, rx) = async_channel::bounded(1);
-                std::thread::spawn(move || {
-                    let _ = tx.send_blocking(machine.resolve_dir(&asked));
-                });
-                return Task::perform(
-                    async move { rx.recv().await.unwrap_or_else(|_| Err("checking stopped".into())) },
-                    Message::ProjectChecked,
-                );
-            }
+            Dialog::Project(form) => return self.submit_project(form),
             Dialog::ConfirmDeleteProject(project) => {
                 let kept = self.kept_for(&[project]);
                 if self.dispatch(Command::DeleteProject(project)).is_some() {
@@ -3010,6 +2847,8 @@ impl App {
                 self.dialog = Some(Dialog::RemoveWorktree(form));
                 return self.update_remove(RemoveMsg::Confirm);
             }
+            // Its fields say what they do.
+            Dialog::Connections(form) => self.dialog = Some(Dialog::Connections(form)),
             Dialog::Remotes(form) => {
                 self.dialog = Some(Dialog::Remotes(form));
                 return self.update_remotes(RemotesMsg::Add);
@@ -3825,15 +3664,6 @@ pub(crate) fn expand_home(p: &str) -> PathBuf {
 /// A folder, with the SSH host it is on (`None`: this computer): the same
 /// path is a different folder on another computer.
 pub(crate) type Place = (Option<String>, PathBuf);
-
-/// Suggests the folder name as project name while the name is still empty.
-fn fill_name_from_dir(name: &mut String, dir: &str) {
-    if name.trim().is_empty()
-        && let Some(base) = PathBuf::from(dir.trim_end_matches(['/', '\\'])).file_name()
-    {
-        *name = base.to_string_lossy().into_owned();
-    }
-}
 
 #[cfg(test)]
 mod tests {

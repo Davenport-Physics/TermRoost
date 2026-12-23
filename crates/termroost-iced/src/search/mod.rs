@@ -1972,7 +1972,7 @@ mod tests {
         // Not over another dialog.
         let _ = app.update(Message::NewProject);
         let _ = app.update(Message::Shortcut(keymap::Action::SearchFiles));
-        assert!(matches!(app.dialog, Some(Dialog::Project { .. })));
+        assert!(matches!(app.dialog, Some(Dialog::Project(_))));
         let _ = app.update(Message::Escape);
 
         // It closes when its folder is no longer the one on screen.

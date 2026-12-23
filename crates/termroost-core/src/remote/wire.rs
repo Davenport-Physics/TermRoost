@@ -27,7 +27,7 @@ pub(crate) const MAX_RESPONSE: usize = 48 << 20;
 /// Changes whenever a message changes. Both ends are the same build (the
 /// remote helper is copied from this one), so this only guards against an
 /// old helper found on the host.
-pub(crate) const VERSION: u32 = 7;
+pub(crate) const VERSION: u32 = 8;
 
 /// The line the remote helper prints before its first frame. What a login
 /// script prints before it is skipped.
@@ -181,6 +181,8 @@ pub(crate) enum Request {
     },
     /// Answers `Result<PathBuf, String>`.
     ResolveDir(PathBuf),
+    /// See [`crate::files::browse`]. Answers `Result<FolderList, String>`.
+    Browse(PathBuf),
     /// Answers `Vec<String>`.
     CompleteDir { partial: String, limit: usize },
     /// Answers `Vec<bool>`.
@@ -223,6 +225,7 @@ impl Request {
             | Request::SearchContext { path, .. }
             | Request::ReplaceInFile { path, .. }
             | Request::ResolveDir(path)
+            | Request::Browse(path)
             | Request::GitStatus(path) => vec![path],
             Request::MoveAll { paths, into } | Request::CopyAll { paths, into } => {
                 paths.iter_mut().chain([into]).collect()

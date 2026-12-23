@@ -304,6 +304,13 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
     assert_eq!(std::fs::read(work.join("new.txt")).unwrap(), b"written there");
     assert_eq!(machine.read_file(&work.join("gone.txt"), 10), Err(files::FsError::NotFound));
     assert_eq!(machine.resolve_dir(&work.join(".")).unwrap(), work);
+    // Its folders, for picking one.
+    std::fs::create_dir_all(work.join("sub/deep")).unwrap();
+    let browsed = machine.browse(&work).unwrap();
+    assert_eq!((&browsed.dir, browsed.parent.as_deref()), (&work, work.parent()));
+    assert_eq!(browsed.folders.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["sub"]);
+    assert_eq!(machine.browse(&browsed.folders[0].path).unwrap().folders[0].name, "deep");
+    assert!(machine.browse(&work.join("gone")).unwrap_err().contains("does not exist"));
     assert_eq!(machine.are_dirs(&[work.clone(), work.join("notes.txt")]), Some(vec![true, false]));
     machine.create_file(&work.join("sub/made.txt")).unwrap();
     assert!(work.join("sub/made.txt").is_file());

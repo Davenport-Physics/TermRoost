@@ -40,7 +40,7 @@ use std::io::BufRead;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::files::{FileMeta, FolderRead, FsError};
+use crate::files::{FileMeta, FolderList, FolderRead, FsError};
 use crate::git::Status;
 use crate::host::client::Duplex;
 use crate::search::engine::{self, Context, Event, Filters, Hit, Matcher, Query};
@@ -413,6 +413,19 @@ impl Machine {
                 h.let_ask_again();
                 h.conn(true)?;
                 h.call(Request::ResolveDir(path.into()), FILES_TIMEOUT).and_then(|r| r)
+            }
+        }
+    }
+
+    /// See [`crate::files::browse`]. Connects first, as
+    /// [`Machine::resolve_dir`] does.
+    pub fn browse(&self, path: &Path) -> Result<FolderList, String> {
+        match self {
+            Machine::Local => crate::files::browse(path),
+            Machine::Remote(h) => {
+                h.let_ask_again();
+                h.conn(true)?;
+                h.call(Request::Browse(path.into()), FILES_TIMEOUT).and_then(|r| r)
             }
         }
     }

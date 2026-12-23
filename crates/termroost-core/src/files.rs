@@ -275,6 +275,54 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// A folder and those in it, for picking one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FolderList {
+    pub dir: PathBuf,
+    /// The folder it is in; `None` at the top.
+    pub parent: Option<PathBuf>,
+    /// By name, ignoring case.
+    pub folders: Vec<SubFolder>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubFolder {
+    pub name: String,
+    pub path: PathBuf,
+    /// Its system leaves it out unless asked (`.config`).
+    pub hidden: bool,
+}
+
+/// The folder at `path`, written as [`resolve_dir`] takes it, and those in it.
+pub fn browse(path: &Path) -> Result<FolderList, String> {
+    let dir = resolve_dir(path)?;
+    let read = std::fs::read_dir(&dir).map_err(|e| format!("can't open {}: {e}", dir.display()))?;
+    let mut folders: Vec<SubFolder> = read
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            SubFolder { hidden: is_hidden(&e, &name), name, path: e.path() }
+        })
+        .collect();
+    folders.sort_by_cached_key(|f| (f.name.to_lowercase(), f.name.clone()));
+    Ok(FolderList { parent: dir.parent().map(Path::to_path_buf), dir, folders })
+}
+
+fn is_hidden(entry: &std::fs::DirEntry, name: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const HIDDEN: u32 = 2;
+        if entry.metadata().is_ok_and(|m| m.file_attributes() & HIDDEN != 0) {
+            return true;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = entry;
+    name.starts_with('.')
+}
+
 /// The folders whose path starts with `partial` (`/srv/a` gives `/srv/app/`
 /// and `/srv/assets/`), for completing a folder as it is typed. At most
 /// `limit` of them, sorted. On Windows a path may be typed with `\` as well
@@ -315,6 +363,30 @@ mod tests {
 
     fn names(entries: &[Entry]) -> Vec<&str> {
         entries.iter().map(|e| e.name.as_str()).collect()
+    }
+
+    #[test]
+    fn a_folder_is_browsed_for_the_folders_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path();
+        for d in ["beta", "Alpha", ".config", "beta/deep"] {
+            std::fs::create_dir(top.join(d)).unwrap();
+        }
+        std::fs::write(top.join("notes.txt"), "").unwrap();
+        let listed = browse(top).unwrap();
+        assert_eq!((listed.dir.as_path(), listed.parent.as_deref()), (top, top.parent()));
+        let shown: Vec<(&str, bool)> = listed.folders.iter().map(|f| (f.name.as_str(), f.hidden)).collect();
+        assert_eq!(shown, [(".config", true), ("Alpha", false), ("beta", false)], "no files, whatever the case");
+        // Into one, and back up from it.
+        let beta = browse(&listed.folders[2].path).unwrap();
+        assert_eq!(beta.folders[0].name, "deep");
+        assert_eq!(browse(&beta.parent.unwrap()), Ok(listed));
+        assert_eq!(browse(&top.join("beta").join("..")).unwrap().dir, top);
+        assert!(browse(&top.join("gone")).unwrap_err().contains("does not exist"));
+        assert!(browse(&top.join("notes.txt")).unwrap_err().contains("is not a folder"));
+        // The top of it all has nothing above it.
+        let root = top.ancestors().last().unwrap();
+        assert_eq!(browse(root).unwrap().parent, None);
     }
 
     #[test]

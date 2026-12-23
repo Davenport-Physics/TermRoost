@@ -469,6 +469,7 @@ impl Server {
                     .and_then(|matcher| replace::replace_in_file(&path, &matcher, &with, &replace, &keep)),
             ),
             Request::ResolveDir(path) => to_value(crate::files::resolve_dir(&path)),
+            Request::Browse(path) => to_value(crate::files::browse(&path)),
             Request::CompleteDir { partial, limit } => to_value(crate::files::complete_dir(&partial, limit)),
             Request::AreDirs(paths) => to_value(crate::files::are_dirs(&paths)),
             Request::AgentInstalled(kind) => {

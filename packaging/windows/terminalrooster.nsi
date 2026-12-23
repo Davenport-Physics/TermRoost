@@ -1,8 +1,8 @@
 ; Windows installer for TerminalRooster (NSIS 3).
 ;
 ; Build it with `cargo xtask package windows`, which compiles the release binary
-; and passes the defines below. To run makensis by hand after
-; `cargo build --release`:
+; and the helpers for other computers, and passes the defines below. To run
+; makensis by hand after `cargo build --release` and `cargo xtask remote`:
 ;
 ;   makensis /DVERSION=0.1.0 packaging\windows\terminalrooster.nsi
 ;
@@ -34,6 +34,19 @@ ManifestDPIAware true
 !ifndef REMOTE_EXE
   !define REMOTE_EXE "${ROOT}\target\release\terminalrooster-remote.exe"
 !endif
+; Those it copies to Linux computers and Macs, one for each processor.
+!ifndef REMOTE_LINUX_x86_64
+  !define REMOTE_LINUX_x86_64 "${ROOT}\target\x86_64-unknown-linux-musl\release\terminalrooster-remote"
+!endif
+!ifndef REMOTE_LINUX_aarch64
+  !define REMOTE_LINUX_aarch64 "${ROOT}\target\aarch64-unknown-linux-musl\release\terminalrooster-remote"
+!endif
+!ifndef REMOTE_MACOS_x86_64
+  !define REMOTE_MACOS_x86_64 "${ROOT}\target\x86_64-apple-darwin\release\terminalrooster-remote"
+!endif
+!ifndef REMOTE_MACOS_aarch64
+  !define REMOTE_MACOS_aarch64 "${ROOT}\target\aarch64-apple-darwin\release\terminalrooster-remote"
+!endif
 !ifndef OUTFILE
   !define OUTFILE "${ROOT}\dist\TerminalRooster-${VERSION}-x64-setup.exe"
 !endif
@@ -43,8 +56,10 @@ ManifestDPIAware true
 ; earlier installs are still found and updated in place.
 !define DISPLAY_NAME "Terminal Rooster"
 !define EXE_NAME "terminalrooster.exe"
-; Next to the app, where it looks for it.
+; Next to the app, where it looks for them.
 !define REMOTE_EXE_NAME "terminalrooster-remote.exe"
+!define REMOTE_LINUX_NAME "terminalrooster-remote-linux"
+!define REMOTE_MACOS_NAME "terminalrooster-remote-macos"
 !define PUBLISHER "Emma Davenport"
 !define HOMEPAGE "https://github.com/Davenport-Physics/TermRoost"
 !define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP_NAME}"
@@ -102,6 +117,10 @@ Section "${DISPLAY_NAME}" SecApp
   ; Overwriting a running exe fails; NSIS then offers Retry once the app is closed.
   File "/oname=${EXE_NAME}" "${EXE}"
   File "/oname=${REMOTE_EXE_NAME}" "${REMOTE_EXE}"
+  File "/oname=${REMOTE_LINUX_NAME}-x86_64" "${REMOTE_LINUX_x86_64}"
+  File "/oname=${REMOTE_LINUX_NAME}-aarch64" "${REMOTE_LINUX_aarch64}"
+  File "/oname=${REMOTE_MACOS_NAME}-x86_64" "${REMOTE_MACOS_x86_64}"
+  File "/oname=${REMOTE_MACOS_NAME}-aarch64" "${REMOTE_MACOS_aarch64}"
   File "/oname=LICENSE.txt" "${ROOT}\LICENSE"
   SetOutPath "$INSTDIR\licenses"
   File "${ROOT}\crates\termroost-iced\fonts\OFL-JetBrainsMono.txt"
@@ -142,6 +161,10 @@ SectionEnd
 Section "Uninstall"
   Delete "$INSTDIR\${EXE_NAME}"
   Delete "$INSTDIR\${REMOTE_EXE_NAME}"
+  Delete "$INSTDIR\${REMOTE_LINUX_NAME}-x86_64"
+  Delete "$INSTDIR\${REMOTE_LINUX_NAME}-aarch64"
+  Delete "$INSTDIR\${REMOTE_MACOS_NAME}-x86_64"
+  Delete "$INSTDIR\${REMOTE_MACOS_NAME}-aarch64"
   Delete "$INSTDIR\LICENSE.txt"
   Delete "$INSTDIR\licenses\OFL-JetBrainsMono.txt"
   Delete "$INSTDIR\licenses\OFL-NotoSansSymbols2.txt"

@@ -7,7 +7,44 @@
 //! each one the way the build will and installs only what's missing: with winget on
 //! Windows, with apt, dnf or pacman on Linux. `--check` only reports.
 
+use std::path::PathBuf;
+use std::process::Command;
+
 use crate::Result;
+
+/// Installs what `cargo xtask remote` needs and is missing: zig,
+/// cargo-zigbuild and Rust's targets. On Linux zig isn't installed, as not
+/// every distribution has a package of it: without it only the helper for
+/// this processor's Linux is built.
+pub fn remote() -> Result<()> {
+    if zig().is_none() && !cfg!(target_os = "linux") {
+        imp::install_zig()?;
+        zig().ok_or("zig still isn't found after installing it")?;
+    }
+    let own = |s: &crate::System| s.os == "linux" && s.processor == std::env::consts::ARCH;
+    let mut systems = crate::systems();
+    if zig().is_none() {
+        systems.retain(own);
+    } else if !has_zigbuild() {
+        crate::run(crate::cargo().args(["install", "--locked", "cargo-zigbuild"]))?;
+    }
+    let missing: Vec<&str> = systems.iter().map(|s| s.target).filter(|t| !crate::has_target(t)).collect();
+    if !missing.is_empty() {
+        crate::run(Command::new("rustup").args(["target", "add"]).args(missing))?;
+    }
+    Ok(())
+}
+
+/// The zig to build with: the one on `PATH`, else where it gets installed.
+pub fn zig() -> Option<PathBuf> {
+    let works = |zig: &PathBuf| Command::new(zig).arg("version").output().is_ok_and(|o| o.status.success());
+    std::iter::once(PathBuf::from("zig")).chain(imp::installed_zigs()).find(works)
+}
+
+pub fn has_zigbuild() -> bool {
+    // (It has no `--version` of its own.)
+    crate::cargo().args(["zigbuild", "--help"]).output().is_ok_and(|o| o.status.success())
+}
 
 /// whisper.cpp's `cmake_minimum_required`.
 #[cfg(any(windows, target_os = "linux"))]
@@ -290,6 +327,26 @@ mod imp {
         Ok(())
     }
 
+    pub fn install_zig() -> Result<()> {
+        winget("zig.zig", "zig")
+    }
+
+    /// Where winget puts zig. A `PATH` read before it was installed doesn't
+    /// have it.
+    pub fn installed_zigs() -> Vec<PathBuf> {
+        let Some(local) = env::var_os("LOCALAPPDATA") else { return Vec::new() };
+        let winget = Path::new(&local).join(r"Microsoft\WinGet");
+        let mut found = vec![winget.join(r"Links\zig.exe")];
+        // `Packages\zig.zig_<source>\zig-<system>-<version>\zig.exe`: without
+        // the rights to make links, winget leaves it there alone.
+        let inside = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path());
+        let packages = inside(winget.join("Packages"));
+        let zigs = packages.filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("zig.zig_")));
+        found.extend(zigs.flat_map(inside).map(|dir| dir.join("zig.exe")));
+        found.retain(|p| p.is_file());
+        found
+    }
+
     /// `path` without the `\\?\` that `canonicalize` adds.
     fn shown(path: &Path) -> String {
         let path = path.to_string_lossy();
@@ -306,6 +363,14 @@ mod imp {
     use crate::Result;
     use std::env;
     use std::process::Command;
+
+    pub fn install_zig() -> Result<()> {
+        Err("zig isn't needed on Linux".into())
+    }
+
+    pub fn installed_zigs() -> Vec<std::path::PathBuf> {
+        Vec::new()
+    }
 
     /// Something the build needs, how to tell it's here, and the packages that bring it.
     struct Need {
@@ -481,6 +546,17 @@ mod imp {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
+    pub fn install_zig() -> crate::Result<()> {
+        crate::run(std::process::Command::new("brew").args(["install", "zig"]))
+            .map_err(|e| format!("{e}; install zig from https://ziglang.org/download"))
+    }
+
+    /// Where Homebrew puts it, on Apple's processors and Intel's: an app
+    /// started from the desktop has neither on its `PATH`.
+    pub fn installed_zigs() -> Vec<std::path::PathBuf> {
+        ["/opt/homebrew/bin/zig", "/usr/local/bin/zig"].map(Into::into).to_vec()
+    }
+
     pub fn setup(_check: bool) -> crate::Result<()> {
         Err("`cargo xtask setup` knows Windows and Linux; here, install CMake 3.14 or newer, a C++ compiler and libclang".into())
     }

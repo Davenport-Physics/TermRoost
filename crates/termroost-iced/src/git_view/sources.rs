@@ -106,7 +106,7 @@ impl App {
         let mut wanted: HashMap<String, (Repo, Option<PathBuf>)> = HashMap::new();
         let mut want = |repo: &Repo, file: &FileDiff, in_worktree: bool| {
             let Some((old, new)) = versions(file) else { return };
-            for (id, path) in [(old, None), (new, in_worktree.then(|| repo.worktree.join(&file.path)))] {
+            for (id, path) in [(old, None), (new, in_worktree.then(|| repo.file(&file.path)))] {
                 if !none(id) {
                     wanted.entry(id.to_owned()).or_insert_with(|| (repo.clone(), path));
                 }

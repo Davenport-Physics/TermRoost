@@ -64,6 +64,13 @@ pub struct Repo {
     pub common_dir: PathBuf,
 }
 
+impl Repo {
+    /// Where the working tree has the file git calls `name`.
+    pub fn file(&self, name: &str) -> PathBuf {
+        self.machine.native(self.worktree.join(name))
+    }
+}
+
 /// What a working tree has checked out.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Head {

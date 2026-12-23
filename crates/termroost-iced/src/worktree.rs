@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use iced::widget::{column, container, operation, pick_list, row, space, text};
 use iced::{Alignment, Element, Length, Task};
 use termroost_core::git::{self, Branches, Head, Plan, Repo, Worktree};
-use termroost_core::{Command, Outcome, ProjectId, TabId};
+use termroost_core::{Command, Machine, Outcome, ProjectId, TabId};
 
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message, expand_home};
 use crate::dialogs::DialogParts;
@@ -86,8 +86,19 @@ impl WorktreeForm {
         if typed.is_empty() {
             return None;
         }
-        let path = expand_home(typed);
-        if path.is_absolute() { Some(path) } else { self.repo.worktree.parent().map(|p| p.join(path)) }
+        let machine = &self.repo.machine;
+        let path = match machine {
+            Machine::Local => expand_home(typed),
+            // `~` is the home folder there.
+            Machine::Remote(host) => match (typed.strip_prefix("~/").or((typed == "~").then_some("")), host.home()) {
+                (Some(rest), Some(home)) => home.join(rest),
+                _ => typed.into(),
+            },
+        };
+        if path.is_absolute() {
+            return Some(path);
+        }
+        self.repo.worktree.parent().map(|beside| machine.native(beside.join(path)))
     }
 
     /// The commit a new branch starts from, as shown to the user.

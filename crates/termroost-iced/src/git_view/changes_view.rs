@@ -198,7 +198,7 @@ impl App {
             actions = actions.push(icon_button(Icon::Close, forget, "Forget it was ignored"));
         }
         if file.status != FileStatus::Deleted {
-            let path = c.repo.worktree.join(&file.path);
+            let path = c.repo.file(&file.path);
             actions = actions.push(icon_button(Icon::Open, Message::Files(FilesMsg::Open(path)), "Open the file"));
         }
         if section == Section::Unstaged && file.fingerprint().is_some() {

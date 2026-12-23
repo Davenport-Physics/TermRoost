@@ -573,7 +573,7 @@ impl App {
                 _ => None,
             });
         let (Some(repo), Some(line)) = (repo, at.line) else { return Task::none() };
-        let path = repo.worktree.join(&at.path);
+        let path = repo.file(&at.path);
         let (tx, rx) = async_channel::bounded(1);
         let file = path.clone();
         std::thread::spawn(move || {

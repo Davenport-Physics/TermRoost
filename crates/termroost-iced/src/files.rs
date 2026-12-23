@@ -740,8 +740,9 @@ impl App {
                 let dir = new.dir.clone();
                 // On a thread: the folder may be on a slow network drive, or another computer.
                 let (tx, rx) = async_channel::bounded(1);
-                let target = path.clone();
                 let machine = self.files_machine();
+                let path = machine.native(path);
+                let target = path.clone();
                 std::thread::spawn(move || {
                     let made = if folder { machine.create_folder(&target) } else { machine.create_file(&target) };
                     let _ = tx.send_blocking(made);

@@ -197,6 +197,61 @@ pub(crate) enum Request {
     Git { repo: Repo, op: GitOp },
 }
 
+impl Request {
+    /// Writes its paths with `/`, for a host that takes nothing else: this
+    /// computer, if it runs Windows, puts `\` between the folders of a path
+    /// it makes from one of the host's.
+    pub fn with_slashes(&mut self) {
+        for path in self.paths_mut() {
+            *path = super::with_slashes(std::mem::take(path));
+        }
+    }
+
+    /// Every path of the host in it.
+    fn paths_mut(&mut self) -> Vec<&mut PathBuf> {
+        match self {
+            Request::OpenTerminal { open, .. } => open.start.cwd.iter_mut().collect(),
+            Request::ListDirs(paths) | Request::AreDirs(paths) => paths.iter_mut().collect(),
+            Request::Metadata(path)
+            | Request::ReadFile { path, .. }
+            | Request::WriteFile { path, .. }
+            | Request::CreateFile(path)
+            | Request::CreateFolder(path)
+            | Request::Rename { path, .. }
+            | Request::Delete(path)
+            | Request::Search { root: path, .. }
+            | Request::SearchContext { path, .. }
+            | Request::ReplaceInFile { path, .. }
+            | Request::ResolveDir(path)
+            | Request::GitStatus(path) => vec![path],
+            Request::MoveAll { paths, into } | Request::CopyAll { paths, into } => {
+                paths.iter_mut().chain([into]).collect()
+            }
+            Request::Git { repo, op } => {
+                let mut paths = vec![&mut repo.worktree, &mut repo.git_dir, &mut repo.common_dir];
+                match op {
+                    GitOp::SamePlaceIn { dir, other } => paths.extend([dir, other]),
+                    GitOp::AddWorktree { path, .. }
+                    | GitOp::Changes(path)
+                    | GitOp::RemoveWorktree { path, .. }
+                    | GitOp::HasWorktree(path)
+                    | GitOp::RemoveLeftover(path)
+                    | GitOp::Committed(path) => paths.push(path),
+                    // The others have none, or git's own, in its repository.
+                    _ => {}
+                }
+                paths
+            }
+            // What a path is completed from is as the user typed it.
+            Request::CompleteDir { .. }
+            | Request::EndTerminals(_)
+            | Request::Scan(_)
+            | Request::AgentInstalled(_)
+            | Request::Utilization => Vec::new(),
+        }
+    }
+}
+
 /// A [`Repo`] method, with its arguments.
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) enum GitOp {
@@ -433,6 +488,32 @@ mod tests {
         let json = serde_json::to_string(&Bytes(b"hi\0".to_vec())).unwrap();
         assert_eq!(json, "\"aGkA\"");
         assert_eq!(serde_json::from_str::<Bytes>(&json).unwrap().0, b"hi\0");
+    }
+
+    #[test]
+    fn paths_go_with_the_hosts_slashes() {
+        let mut copy =
+            Request::CopyAll { paths: vec![r"/srv/app\a.txt".into(), "/srv/b".into()], into: r"/srv\to".into() };
+        copy.with_slashes();
+        let Request::CopyAll { paths, into } = &copy else { unreachable!() };
+        // As text: Windows takes paths with either slash for the same.
+        let shown = |path: &PathBuf| path.to_string_lossy().into_owned();
+        assert_eq!(paths.iter().map(shown).collect::<Vec<_>>(), ["/srv/app/a.txt", "/srv/b"]);
+        assert_eq!(shown(into), "/srv/to");
+        let repo = Repo {
+            machine: Default::default(),
+            worktree: "/srv/app".into(),
+            git_dir: "/srv/app/.git".into(),
+            common_dir: "/srv/app/.git".into(),
+        };
+        let mut git = Request::Git { repo, op: GitOp::RemoveWorktree { path: r"/srv\app-x".into(), force: false } };
+        git.with_slashes();
+        let Request::Git { op: GitOp::RemoveWorktree { path, .. }, .. } = &git else { unreachable!() };
+        assert_eq!(shown(path), "/srv/app-x");
+        // What isn't a path stays as it is.
+        let mut write = Request::Rename { path: "/a".into(), name: r"b\c".into() };
+        write.with_slashes();
+        assert!(matches!(&write, Request::Rename { name, .. } if name == r"b\c"));
     }
 
     #[test]

@@ -44,7 +44,7 @@ impl App {
         let theme = self.diff_theme();
         for (index, file) in d.files.iter().enumerate() {
             let open = (file.status != FileStatus::Deleted).then(|| {
-                let path = c.repo.worktree.join(&file.path);
+                let path = c.repo.file(&file.path);
                 icon_button(Icon::Open, Message::Files(FilesMsg::Open(path)), "Open the file as it is now")
             });
             let toggle = Message::GitView(GitViewMsg::ToggleFile(doc, file.path.clone()));

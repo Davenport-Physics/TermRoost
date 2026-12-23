@@ -319,13 +319,13 @@ impl RemoteHost {
     /// connection there is (see [`Self::ready`]).
     pub(crate) fn call<T: DeserializeOwned>(&self, request: Request, timeout: Duration) -> Result<T, String> {
         let conn = self.ready()?;
-        let value = conn.call(&request, timeout).map_err(String::from)?;
+        let value = conn.call(request, timeout).map_err(String::from)?;
         serde_json::from_value(value).map_err(|e| format!("unexpected answer from {}: {e}", self.0.name))
     }
 
     /// Like [`Self::call`], only if connected now.
     pub(crate) fn call_if_up<T: DeserializeOwned>(&self, request: Request, timeout: Duration) -> Option<T> {
-        let value = self.up()?.call(&request, timeout).ok()?;
+        let value = self.up()?.call(request, timeout).ok()?;
         serde_json::from_value(value).ok()
     }
 
@@ -486,11 +486,14 @@ impl Conn {
         proto::write_frame(&mut *w, kind, payload).and_then(|()| w.flush())
     }
 
-    fn call(&self, request: &impl Serialize, timeout: Duration) -> Result<serde_json::Value, CallError> {
+    fn call(&self, mut request: Request, timeout: Duration) -> Result<serde_json::Value, CallError> {
+        if cfg!(windows) && self.hello.os != "windows" {
+            request.with_slashes();
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel();
         self.pending.lock().unwrap().insert(id, tx);
-        let json = serde_json::to_vec(request).map_err(|e| CallError::Failed(e.to_string()))?;
+        let json = serde_json::to_vec(&request).map_err(|e| CallError::Failed(e.to_string()))?;
         if let Err(e) = self.send(wire::REQUEST, &wire::numbered(id, &json)) {
             self.pending.lock().unwrap().remove(&id);
             return Err(CallError::Lost(format!("lost the connection to {}: {e}", self.host)));
@@ -525,7 +528,7 @@ impl Conn {
         let (tx, rx) = mpsc::channel();
         self.channels.lock().unwrap().insert(channel, tx);
         let result = self
-            .call(&request(channel), OPEN_TIMEOUT)
+            .call(request(channel), OPEN_TIMEOUT)
             .and_then(|v| serde_json::from_value::<Result<T, String>>(v).map_err(|e| CallError::Failed(e.to_string())));
         let opened = match result {
             Ok(Ok(opened)) => opened,

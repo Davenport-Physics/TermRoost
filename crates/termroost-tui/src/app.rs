@@ -734,7 +734,8 @@ impl App {
     /// Shows the project working in `dir` (on SSH host `host`, or this
     /// computer), adding one if there is none.
     fn open_folder(&mut self, host: Option<String>, dir: PathBuf) {
-        let dir: PathBuf = dir.components().collect();
+        // Not one of a host, which may write paths another way.
+        let dir = if host.is_some() { dir } else { dir.components().collect() };
         let existing = self
             .core
             .state()

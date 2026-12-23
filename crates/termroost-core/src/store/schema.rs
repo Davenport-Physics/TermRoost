@@ -122,6 +122,16 @@ const MIGRATIONS: &[&str] = &[
     // 13: terminals that show what sub-agents do (JSON of `follow::Follow`).
     // NULL for the others; older versions start a shell in them.
     "ALTER TABLE panes ADD COLUMN follow TEXT;",
+    // 14: connections to SSH hosts. The hosts of projects made before get
+    // theirs as the state is loaded (`adopt_hosts` in the crate's root).
+    r#"
+    CREATE TABLE connections (
+        id         INTEGER PRIMARY KEY,
+        name       TEXT NOT NULL DEFAULT '',
+        host       TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    "#,
 ];
 
 /// Gives notes of no project to the selected project, else the first. They

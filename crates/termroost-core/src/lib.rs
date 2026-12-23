@@ -224,6 +224,7 @@ impl Core {
             tracing::warn!("repaired {} inconsistencies in saved state", repairs.len());
             store.write(repairs);
         }
+        store.write(adopt_hosts(&mut state, &mut next_id));
         if let Some(dir) = &integration {
             // Archived terminals keep their history for when they are back.
             let archived: HashSet<PaneId> = state.archived.iter().flat_map(|a| a.panes.iter().map(|p| p.id)).collect();
@@ -705,6 +706,27 @@ impl Core {
         result
     }
 
+    /// `host` as a connection keeps it, if `ssh` can take it and no
+    /// connection but `own` has it.
+    fn free_host(&self, host: &str, own: Option<ConnectionId>) -> Result<String> {
+        let host = host.trim().to_owned();
+        remote::check_host(&host).map_err(Error::Invalid)?;
+        match self.state.connection_to(&host) {
+            Some(c) if Some(c.id) != own => Err(Error::Invalid(format!("there is a connection to {host} already"))),
+            _ => Ok(host),
+        }
+    }
+
+    /// Adds a connection to `host`, which has none.
+    fn connect_to(&mut self, name: String, host: String, ops: &mut Vec<StoreOp>) -> ConnectionId {
+        let id = ConnectionId(self.alloc());
+        let connection = SshConnection { id, name, host, created_at: model::now() };
+        ops.push(StoreOp::UpsertConnection(connection.clone()));
+        self.state.connections.push(connection);
+        self.state.sort();
+        id
+    }
+
     fn alloc(&mut self) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
@@ -719,6 +741,9 @@ impl Core {
                 let host = host.map(|h| h.trim().to_owned()).filter(|h| !h.is_empty());
                 if let Some(h) = &host {
                     remote::check_host(h).map_err(Error::Invalid)?;
+                    if self.state.connection_to(h).is_none() {
+                        self.connect_to(String::new(), h.clone(), ops);
+                    }
                 }
                 let id = ProjectId(self.alloc());
                 let sort_order = self.state.projects.iter().map(|p| p.sort_order + 1).max().unwrap_or(0);
@@ -1378,6 +1403,36 @@ impl Core {
                     return Err(Error::NotFound("command"));
                 }
                 ops.push(StoreOp::DeleteCommand(command));
+                Ok(Outcome::None)
+            }
+
+            C::AddConnection { name, host } => {
+                let host = self.free_host(&host, None)?;
+                Ok(Outcome::Connection(self.connect_to(name.trim().to_owned(), host, ops)))
+            }
+            C::EditConnection { connection, name, host } => {
+                let was = self.state.connection(connection).ok_or(Error::NotFound("connection"))?.host.clone();
+                let host = self.free_host(&host, Some(connection))?;
+                if host != was && self.state.projects_on(&was).next().is_some() {
+                    return Err(Error::Invalid(format!("projects are on {was}, so its host can't be changed")));
+                }
+                let c = self.state.connections.iter_mut().find(|c| c.id == connection).expect("exists");
+                (c.name, c.host) = (name.trim().to_owned(), host.clone());
+                ops.push(StoreOp::UpsertConnection(c.clone()));
+                self.state.sort();
+                if host != was {
+                    self.remotes.host(&was).disconnect();
+                }
+                Ok(Outcome::None)
+            }
+            C::RemoveConnection(connection) => {
+                let host = self.state.connection(connection).ok_or(Error::NotFound("connection"))?.host.clone();
+                if self.state.projects_on(&host).next().is_some() {
+                    return Err(Error::Invalid(format!("projects are on {host}")));
+                }
+                self.state.connections.retain(|c| c.id != connection);
+                ops.push(StoreOp::DeleteConnection(connection));
+                self.remotes.host(&host).disconnect();
                 Ok(Outcome::None)
             }
 
@@ -2366,7 +2421,7 @@ fn max_id(s: &AppState) -> i64 {
     let pa = s.panes.keys().map(|x| x.0);
     let ta = s.tasks.iter().map(|x| x.id.0);
     let n = s.notes.iter().map(|x| x.id.0);
-    let c = s.commands.iter().map(|x| x.id.0);
+    let c = s.commands.iter().map(|x| x.id.0).chain(s.connections.iter().map(|x| x.id.0));
     let a = s.archived.iter().flat_map(|a| {
         let ids = a.tabs.iter().map(|x| x.id.0).chain(a.panes.iter().map(|x| x.id.0));
         let ids = ids.chain(a.tasks.iter().map(|x| x.id.0)).chain(a.notes.iter().map(|x| x.id.0));
@@ -2374,6 +2429,26 @@ fn max_id(s: &AppState) -> i64 {
         std::iter::once(a.project.id.0).chain(ids)
     });
     p.chain(g).chain(t).chain(pa).chain(ta).chain(n).chain(c).chain(a).max().unwrap_or(0)
+}
+
+/// Gives the hosts of projects a connection where they have none: those of
+/// projects made before there were connections, or by an older version since.
+/// Returns the writes that keep them.
+fn adopt_hosts(state: &mut AppState, next_id: &mut i64) -> Vec<StoreOp> {
+    let projects = state.projects.iter().chain(state.archived.iter().map(|a| &a.project));
+    let hosts: std::collections::BTreeSet<String> =
+        projects.filter_map(|p| p.host.clone()).filter(|h| state.connection_to(h).is_none()).collect();
+    let mut ops = Vec::new();
+    for host in hosts {
+        tracing::info!(host, "a host of projects gets a connection");
+        let id = ConnectionId(*next_id);
+        *next_id += 1;
+        let connection = SshConnection { id, name: String::new(), host, created_at: model::now() };
+        ops.push(StoreOp::UpsertConnection(connection.clone()));
+        state.connections.push(connection);
+    }
+    state.sort();
+    ops
 }
 
 /// "Note N", with the lowest N none of `notes` is named.

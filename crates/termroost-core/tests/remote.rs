@@ -332,6 +332,74 @@ fn a_remote_project_runs_its_terminals_and_files_on_the_host() {
 }
 
 #[test]
+fn projects_are_made_from_kept_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let _helpers = Helpers(dir.path().to_path_buf());
+    let mut core = open(dir.path());
+    let add = |core: &mut Core, name: &str, host: &str| {
+        let added = core.dispatch(Command::AddConnection { name: name.into(), host: host.into() });
+        added.map(|outcome| match outcome {
+            Outcome::Connection(connection) => connection,
+            other => panic!("{other:?}"),
+        })
+    };
+    let labels = |core: &Core| core.state().connections.iter().map(|c| c.label().to_owned()).collect::<Vec<String>>();
+    assert!(core.state().connections.is_empty());
+
+    let there = add(&mut core, " Work box ", &format!(" {HOST} ")).unwrap();
+    let other = add(&mut core, "", "beta").unwrap();
+    assert_eq!(labels(&core), ["beta", "Work box"], "by what they are shown as");
+    assert_eq!(core.state().connection(there).unwrap().host, HOST);
+    assert_eq!(core.remote_status(HOST), RemoteStatus::Idle, "kept, not connected to");
+    assert!(add(&mut core, "again", HOST).is_err(), "one for each host");
+    assert!(add(&mut core, "", "-oProxyCommand=x").is_err() && add(&mut core, "", " ").is_err());
+    let edit = |connection, name: &str, host: &str| Command::EditConnection {
+        connection,
+        name: name.into(),
+        host: host.into(),
+    };
+    assert!(core.dispatch(edit(other, "", HOST)).is_err(), "that host has one");
+    core.dispatch(edit(other, "Zeta", "me@beta")).unwrap();
+    assert_eq!(labels(&core), ["Work box", "Zeta"]);
+
+    // A project there: the connection stays, on the host it has.
+    let (project, pane) = remote_project(&mut core, dir.path());
+    assert_eq!(labels(&core), ["Work box", "Zeta"], "its host has a connection");
+    type_line(&core, pane, &say("it-runs"));
+    wait_for_text(&mut core, pane, "it-runs");
+    assert!(core.dispatch(edit(there, "Work box", "elsewhere")).is_err());
+    core.dispatch(edit(there, "Office", HOST)).unwrap();
+    assert!(core.dispatch(Command::RemoveConnection(there)).is_err());
+    core.dispatch(Command::ArchiveProject(project)).unwrap();
+    assert!(core.dispatch(Command::RemoveConnection(there)).is_err(), "it may be restored");
+    core.dispatch(Command::RemoveConnection(other)).unwrap();
+
+    // Kept over a restart. A project made without one brings its own, and
+    // so does one an older version made.
+    let kept = core.state().connections.clone();
+    assert_eq!(labels(&core), ["Office"]);
+    core.shutdown();
+    drop(core);
+    let db = rusqlite::Connection::open(dir.path().join("data").join("terminalrooster.db")).unwrap();
+    let mut core = open(dir.path());
+    assert_eq!(core.state().connections, kept);
+    core.shutdown();
+    drop(core);
+    assert_eq!(db.execute("DELETE FROM connections", []).unwrap(), 1);
+    drop(db);
+    let mut core = open(dir.path());
+    assert_eq!(labels(&core), [HOST]);
+    let adopted = core.state().connections[0].id;
+    core.dispatch(Command::DeleteProject(project)).unwrap();
+    core.dispatch(Command::RemoveConnection(adopted)).unwrap();
+    assert!(core.state().connections.is_empty());
+    let (_, pane) = remote_project(&mut core, dir.path());
+    assert_eq!(labels(&core), [HOST]);
+    type_line(&core, pane, &say("it-runs"));
+    wait_for_text(&mut core, pane, "it-runs");
+}
+
+#[test]
 fn a_remote_terminal_runs_on_through_a_broken_connection() {
     let dir = tempfile::tempdir().unwrap();
     let _helpers = Helpers(dir.path().to_path_buf());

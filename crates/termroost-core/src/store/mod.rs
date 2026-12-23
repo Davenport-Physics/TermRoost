@@ -42,6 +42,8 @@ pub enum StoreOp {
     DeleteNote(NoteId),
     UpsertCommand(RunCommand),
     DeleteCommand(RunCommandId),
+    UpsertConnection(SshConnection),
+    DeleteConnection(ConnectionId),
     SelectedProject(Option<ProjectId>),
     Settings(Settings),
     Gui(String, String),
@@ -345,6 +347,16 @@ fn apply(c: &Connection, op: &StoreOp) -> rusqlite::Result<()> {
         StoreOp::DeleteCommand(id) => {
             c.execute("DELETE FROM run_commands WHERE id = ?1", [id.0])?;
         }
+        StoreOp::UpsertConnection(n) => {
+            c.execute(
+                "INSERT INTO connections (id, name, host, created_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(id) DO UPDATE SET name = excluded.name, host = excluded.host",
+                params![n.id.0, n.name, n.host, n.created_at],
+            )?;
+        }
+        StoreOp::DeleteConnection(id) => {
+            c.execute("DELETE FROM connections WHERE id = ?1", [id.0])?;
+        }
         StoreOp::SelectedProject(p) => match p {
             Some(p) => set_kv(c, KV_SELECTED_PROJECT, &p.0.to_string())?,
             None => {
@@ -522,6 +534,13 @@ fn load(c: &Connection) -> rusqlite::Result<AppState> {
                 sort_order: r.get(5)?,
                 created_at: r.get(6)?,
             })
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+
+    let mut stmt = c.prepare("SELECT id, name, host, created_at FROM connections")?;
+    state.connections = stmt
+        .query_map([], |r| {
+            Ok(SshConnection { id: ConnectionId(r.get(0)?), name: r.get(1)?, host: r.get(2)?, created_at: r.get(3)? })
         })?
         .collect::<rusqlite::Result<_>>()?;
 

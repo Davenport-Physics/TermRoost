@@ -56,6 +56,10 @@ id_type!(
     /// Identifier of a [`RunCommand`].
     RunCommandId
 );
+id_type!(
+    /// Identifier of an [`SshConnection`].
+    ConnectionId
+);
 
 /// A project: a named working directory that owns tabs and tasks.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -177,6 +181,26 @@ pub struct RunCommand {
     pub created_at: i64,
 }
 
+/// Another computer reached over SSH, to make projects on. Every host a
+/// project is on has one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SshConnection {
+    pub id: ConnectionId,
+    /// What the user calls it; empty: it goes by its host.
+    pub name: String,
+    /// The host as `ssh` takes it, which its projects name
+    /// ([`Project::host`]). No other connection has it.
+    pub host: String,
+    pub created_at: i64,
+}
+
+impl SshConnection {
+    /// What it is shown as.
+    pub fn label(&self) -> &str {
+        if self.name.is_empty() { &self.host } else { &self.name }
+    }
+}
+
 impl std::fmt::Debug for Note {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // Not the text: logs must not show what people paste (passwords, keys).
@@ -248,6 +272,8 @@ pub struct AppState {
     pub notes: Vec<Note>,
     /// Sorted by project, then `sort_order`.
     pub commands: Vec<RunCommand>,
+    /// Sorted by what they are shown as.
+    pub connections: Vec<SshConnection>,
     pub selected_project: Option<ProjectId>,
     pub settings: Settings,
     /// Opaque key/value storage for front ends (window geometry, panel widths...).
@@ -361,6 +387,21 @@ impl AppState {
         self.commands.iter_mut().find(|c| c.id == id)
     }
 
+    pub fn connection(&self, id: ConnectionId) -> Option<&SshConnection> {
+        self.connections.iter().find(|c| c.id == id)
+    }
+
+    /// The connection to `host`.
+    pub fn connection_to(&self, host: &str) -> Option<&SshConnection> {
+        self.connections.iter().find(|c| c.host == host)
+    }
+
+    /// The projects on `host`, archived ones too.
+    pub fn projects_on<'a>(&'a self, host: &'a str) -> impl Iterator<Item = &'a Project> {
+        let all = self.projects.iter().chain(self.archived.iter().map(|a| &a.project));
+        all.filter(move |p| p.host.as_deref() == Some(host))
+    }
+
     /// Tabs of a project in display order.
     pub fn tabs_of(&self, project: ProjectId) -> impl Iterator<Item = &Tab> {
         self.tabs.iter().filter(move |t| t.project == project)
@@ -433,6 +474,7 @@ impl AppState {
             (p.group.and_then(|g| first.get(&g).copied()).unwrap_or(own), own)
         });
         self.groups.sort_by_key(|g| g.id);
+        self.connections.sort_by_cached_key(|c| (c.label().to_lowercase(), c.id));
         let order: HashMap<ProjectId, usize> = self.projects.iter().enumerate().map(|(i, p)| (p.id, i)).collect();
         let rank = |p: &ProjectId| order.get(p).copied().unwrap_or(usize::MAX);
         self.tabs.sort_by_key(|t| (rank(&t.project), t.sort_order, t.id));

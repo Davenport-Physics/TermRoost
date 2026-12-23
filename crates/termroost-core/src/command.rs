@@ -10,7 +10,7 @@ use crate::alert::Alert;
 use crate::detect::ObservedAgent;
 use crate::follow::Follow;
 use crate::layout::{Axis, Layout};
-use crate::model::{GroupId, NoteId, PaneId, ProjectId, RunCommandId, TabId, TaskId};
+use crate::model::{ConnectionId, GroupId, NoteId, PaneId, ProjectId, RunCommandId, TabId, TaskId};
 use crate::run::RunSpec;
 
 /// A state change requested by the front end.
@@ -21,7 +21,8 @@ pub enum Command {
         name: String,
         working_dir: PathBuf,
         shell: Option<String>,
-        /// The SSH host its folder is on (see [`crate::Project::host`]).
+        /// The SSH host its folder is on (see [`crate::Project::host`]). One
+        /// without a connection yet gets one.
         #[serde(default)]
         host: Option<String>,
     },
@@ -274,6 +275,24 @@ pub enum Command {
     },
     DeleteCommand(RunCommandId),
 
+    /// Keeps a connection to an SSH host, to make projects there
+    /// ([`Outcome::Connection`]). Nothing connects by this. Refused for a
+    /// host that has one.
+    AddConnection {
+        /// What it is shown as; empty: its host.
+        name: String,
+        host: String,
+    },
+    /// Changes a connection. Its host can't be changed while projects are
+    /// on it: they stay on the computer they were made on.
+    EditConnection {
+        connection: ConnectionId,
+        name: String,
+        host: String,
+    },
+    /// Forgets a connection. Refused while projects are on its host.
+    RemoveConnection(ConnectionId),
+
     SetDefaultShell(Option<String>),
     /// Turns the bash and PowerShell integration that reports failed commands
     /// on or off, for shells started from now on.
@@ -297,6 +316,7 @@ pub enum Outcome {
     Task(TaskId),
     Note(NoteId),
     Command(RunCommandId),
+    Connection(ConnectionId),
     /// A tab was relocated; this many of its terminals were busy and stayed
     /// in the old directory.
     Relocated {

@@ -294,7 +294,17 @@ impl App {
             RemoteStatus::Connecting => ("connecting…", Tone::Warning, None),
             RemoteStatus::Copying => ("copying Terminal Rooster's helper there…", Tone::Warning, None),
             RemoteStatus::Lost => ("connection lost", Tone::Warning, None),
-            RemoteStatus::Failed(e) | RemoteStatus::NoHelper { why: e, .. } => ("can't connect", Tone::Danger, Some(e)),
+            RemoteStatus::Failed(e) => ("can't connect", Tone::Danger, Some(e)),
+            RemoteStatus::NoHelper { system, .. } if termroost_core::remote::helpers::can_build(&system) => {
+                // The connections say what it takes, and do it.
+                let note = text("needs a helper").size(MUTED_SIZE).style(theme::tone_text_style(Tone::Warning));
+                let open = mouse_area(note)
+                    .on_press(Message::Connections(ConnectionsMsg::Open))
+                    .interaction(iced::mouse::Interaction::Pointer);
+                let why = format!("There is no Terminal Rooster helper for {system} here yet\nClick to build it");
+                return Some(tip(open, why, tooltip::Position::Bottom));
+            }
+            RemoteStatus::NoHelper { why, .. } => ("can't connect", Tone::Danger, Some(why)),
             RemoteStatus::Idle | RemoteStatus::Connected => return None,
         };
         let note = text(line).size(MUTED_SIZE).wrapping(text::Wrapping::None).style(theme::tone_text_style(tone));

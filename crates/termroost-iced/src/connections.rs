@@ -254,7 +254,8 @@ impl App {
             RemoteStatus::Copying => Some(("Copying the helper…", Tone::Neutral)),
             RemoteStatus::Connected => Some(("Connected", Tone::Success)),
             RemoteStatus::Lost => Some(("Connection lost", Tone::Warning)),
-            RemoteStatus::Failed(_) | RemoteStatus::NoHelper { .. } => Some(("Can't connect", Tone::Danger)),
+            RemoteStatus::Failed(_) => Some(("Can't connect", Tone::Danger)),
+            RemoteStatus::NoHelper { .. } => Some(("Needs a helper", Tone::Warning)),
         };
         let mut name = row![text(c.label()).size(13).font(SEMIBOLD)].spacing(6).align_y(Alignment::Center);
         if let Some((label, tone)) = mark {
@@ -278,13 +279,14 @@ impl App {
             if free { "Remove" } else { "Its projects, archived ones too, have to be deleted first" },
         );
         let line = row![info, new, edit, remove].spacing(8).align_y(Alignment::Center);
-        let trouble: Option<Element<'_, Message>> = match status {
-            RemoteStatus::Failed(why) | RemoteStatus::NoHelper { why, .. } => {
+        let trouble = match status {
+            RemoteStatus::Failed(why) => {
                 let again =
                     ui::small("Try again", theme::button_secondary).on_press(Message::ConnectHost(c.host.clone()));
                 let note = container(ui::note_text(Tone::Danger, why)).width(Length::Fill);
                 Some(row![note, again].spacing(8).align_y(Alignment::Center).into())
             }
+            RemoteStatus::NoHelper { .. } => self.missing_helper(&c.host),
             _ => None,
         };
         container(column![line].push(trouble).spacing(8)).padding([8, 12]).width(Length::Fill).into()

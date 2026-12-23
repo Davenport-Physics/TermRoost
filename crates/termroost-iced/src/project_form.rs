@@ -277,6 +277,17 @@ impl App {
         })
     }
 
+    /// The form's host can be connected to now, which it couldn't be: goes
+    /// on where that stopped it. Returns the host, if that connects to it.
+    pub(crate) fn resume_project_form(&mut self) -> (Option<String>, Task<Message>) {
+        let Some(f) = self.project_form() else { return (None, Task::none()) };
+        f.error = None;
+        match &f.browser {
+            Some(b) if b.error.is_some() => (f.host.clone(), self.update_project_form(ProjectMsg::GoToPath)),
+            _ => (None, Task::none()),
+        }
+    }
+
     /// Takes the folder picked, or checks the form and makes its project.
     pub(crate) fn submit_project(&mut self, mut form: Box<ProjectForm>) -> Task<Message> {
         if form.checking || form.browser.is_some() {
@@ -414,7 +425,10 @@ impl App {
             col = col.push(muted_text(self.asking(host)));
         }
         if let Some(e) = &f.error {
-            col = col.push(ui::note_text(Tone::Danger, e));
+            col = col.push(match f.host.as_deref().and_then(|host| self.missing_helper(host)) {
+                Some(missing) => missing,
+                None => ui::note_text(Tone::Danger, e),
+            });
         }
         let title = if f.editing.is_some() { "Edit project" } else { "New project" };
         let confirm = if f.editing.is_some() { "Save" } else { "Create" };
@@ -480,12 +494,14 @@ impl App {
         // Why there is no list, in its place; or that what was typed isn't
         // there, over the one that is.
         if let Some(e) = &b.error {
-            let again = b
-                .listed
-                .is_none()
-                .then(|| ui::small("Try again", theme::button_secondary).on_press(msg(ProjectMsg::GoToPath)));
-            let note = container(ui::note_text(Tone::Danger, e)).width(Length::Fill);
-            col = col.push(row![note].push(again).spacing(8).align_y(Alignment::Center));
+            col = col.push(self.missing_helper(host).unwrap_or_else(|| {
+                let again = b
+                    .listed
+                    .is_none()
+                    .then(|| ui::small("Try again", theme::button_secondary).on_press(msg(ProjectMsg::GoToPath)));
+                let note = container(ui::note_text(Tone::Danger, e)).width(Length::Fill);
+                row![note].push(again).spacing(8).align_y(Alignment::Center).into()
+            }));
         }
         if b.listed.is_some() || b.error.is_none() {
             col = col.push(list);

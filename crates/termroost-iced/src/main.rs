@@ -53,6 +53,7 @@ mod project_form;
 mod recent;
 #[cfg(windows)]
 mod recycle_bin;
+mod remote_helpers;
 mod remotes;
 mod reorder;
 mod reveal;

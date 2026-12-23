@@ -162,16 +162,23 @@ fn dirs_for(windows: bool, home: &Path, local_app_data: Option<&Path>) -> Vec<Pa
     out
 }
 
-/// Whether `kind` is installed: on `path` (a `PATH` value) or in the folder
-/// its install script uses.
+/// Where Homebrew puts programs, on Apple's processors and Intel's. A
+/// terminal's shell has them on its `PATH`; what SSH or the desktop starts
+/// doesn't.
+const HOMEBREW: [&str; 2] = ["/opt/homebrew/bin", "/usr/local/bin"];
+
+/// Whether `kind` is installed: on `path` (a `PATH` value), in the folder
+/// its install script uses, or on a Mac in Homebrew's.
 pub fn is_installed(kind: AgentKind, path: &OsStr) -> bool {
     let Some(dirs) = directories::BaseDirs::new() else { return true };
     let local = cfg!(windows).then(|| dirs.data_local_dir());
     let own = kind.install_dir(cfg!(windows), dirs.home_dir(), local);
-    found(kind.as_str(), path, own.as_deref(), cfg!(windows))
+    let brew = HOMEBREW.iter().map(PathBuf::from).filter(|_| cfg!(target_os = "macos"));
+    let others: Vec<PathBuf> = own.into_iter().chain(brew).collect();
+    found(kind.as_str(), path, &others, cfg!(windows))
 }
 
-fn found(program: &str, path: &OsStr, own: Option<&Path>, windows: bool) -> bool {
+fn found(program: &str, path: &OsStr, others: &[PathBuf], windows: bool) -> bool {
     // npm installs a `.cmd` and a `.ps1` on Windows, which run in the shells as well.
     let names: Vec<String> = if windows {
         ["exe", "cmd", "bat", "com", "ps1"].iter().map(|ext| format!("{program}.{ext}")).collect()
@@ -180,7 +187,7 @@ fn found(program: &str, path: &OsStr, own: Option<&Path>, windows: bool) -> bool
     };
     std::env::split_paths(path)
         .filter(|d| d.is_absolute())
-        .chain(own.map(Path::to_path_buf))
+        .chain(others.iter().cloned())
         .any(|d| names.iter().any(|n| d.join(n).is_file()))
 }
 
@@ -341,12 +348,12 @@ mod tests {
         let exe = |dir: &Path, name: &str| std::fs::write(dir.join(name), "").unwrap();
         let path = std::env::join_paths([on_path.path()]).unwrap();
         let windows = cfg!(windows);
-        assert!(!found("codex", &path, Some(own.path()), windows));
+        assert!(!found("codex", &path, &[own.path().to_path_buf()], windows));
         exe(own.path(), if windows { "codex.exe" } else { "codex" });
-        assert!(found("codex", &path, Some(own.path()), windows));
-        assert!(!found("grok", &path, None, windows));
+        assert!(found("codex", &path, &[own.path().to_path_buf()], windows));
+        assert!(!found("grok", &path, &[], windows));
         exe(on_path.path(), if windows { "grok.cmd" } else { "grok" });
-        assert!(found("grok", &path, None, windows), "npm's .cmd counts on Windows");
+        assert!(found("grok", &path, &[], windows), "npm's .cmd counts on Windows");
     }
 
     #[test]

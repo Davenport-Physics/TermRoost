@@ -68,12 +68,19 @@ pub(crate) fn install(data_dir: &Path) -> io::Result<PathBuf> {
     // The shells create the history files, but not their folder.
     std::fs::create_dir_all(dir.join(HISTORY_DIR))?;
     std::fs::create_dir_all(dir.join(ZSH_DIR))?;
-    write_if_changed(&dir.join(BASH_FILE), BASH)?;
-    write_if_changed(&dir.join(ZSH_FILE), ZSH)?;
-    write_if_changed(&dir.join(ZSH_DIR).join(".zshenv"), ZSHENV)?;
-    write_if_changed(&dir.join(PWSH_FILE), PWSH)?;
+    write_if_changed(&dir.join(BASH_FILE), &script(BASH))?;
+    write_if_changed(&dir.join(ZSH_FILE), &script(ZSH))?;
+    write_if_changed(&dir.join(ZSH_DIR).join(".zshenv"), &script(ZSHENV))?;
+    write_if_changed(&dir.join(PWSH_FILE), &script(PWSH))?;
     crate::agent::key::install(&dir)?;
     Ok(dir)
+}
+
+/// `text` with the line ends every shell takes. Git may have checked it out
+/// with Windows', which bash and zsh trip over: also on a Mac or Linux host
+/// whose helper was built on Windows.
+fn script(text: &str) -> String {
+    text.replace("\r\n", "\n")
 }
 
 pub(crate) fn write_if_changed(path: &Path, text: &str) -> io::Result<()> {
@@ -311,11 +318,14 @@ mod tests {
     fn install_writes_and_refreshes() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = install(tmp.path()).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join(BASH_FILE)).unwrap(), BASH);
-        assert_eq!(std::fs::read_to_string(dir.join(ZSH_FILE)).unwrap(), ZSH);
-        assert_eq!(std::fs::read_to_string(dir.join(ZSH_DIR).join(".zshenv")).unwrap(), ZSHENV);
+        let written = |file: &Path| std::fs::read_to_string(dir.join(file)).unwrap();
+        let zshenv = Path::new(ZSH_DIR).join(".zshenv");
+        for (file, text) in [(BASH_FILE.as_ref(), BASH), (ZSH_FILE.as_ref(), ZSH), (zshenv.as_path(), ZSHENV)] {
+            assert_eq!(written(file), script(text));
+            assert!(!written(file).contains('\r'), "{}", file.display());
+        }
         std::fs::write(dir.join(PWSH_FILE), "old").unwrap();
         install(tmp.path()).unwrap();
-        assert_eq!(std::fs::read_to_string(dir.join(PWSH_FILE)).unwrap(), PWSH);
+        assert_eq!(written(PWSH_FILE.as_ref()), script(PWSH));
     }
 }

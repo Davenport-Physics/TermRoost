@@ -2,9 +2,18 @@
 
 A project can live on another computer that you reach with SSH, such as a server or a cloud machine. Its terminals, coding agents, files, search, and Git all run there, and the project shows in the list like any other.
 
-## Adding one
+## Connections
 
-In **New project**, type the host in **Computer** the way `ssh` takes it: a name from `~/.ssh/config` (such as `droplet`) or `user@address`. The list beside the field offers the hosts in your `~/.ssh/config`. Then type the folder on that computer: `~/app`, `/srv/app` (on Windows `C:\Users\me\app`), or a path relative to the home folder there. Terminal Rooster connects to check that the folder exists, and says why if it can't.
+The button left of **+** in the Projects header opens **SSH connections**: the computers you make projects on.
+
+- **Adding one:** Type the host the way `ssh` takes it: a name from `~/.ssh/config` (such as `droplet`) or `user@address`. A name of your own is optional. The hosts in your `~/.ssh/config` are listed below, to add with a click. Terminal Rooster connects right away, and says why if it can't.
+- **Changing or removing one:** Use the buttons beside it. A connection that projects use can't be removed.
+
+## Making a project there
+
+Click **New project** beside the connection, and pick the folder from that computer's own folders. You can type a path too: `~/app`, or `/srv/app` (on Windows `C:\Users\me\app`). The project gets the folder's name unless you give it another.
+
+**+** makes one too: choose the connection in **Computer**, or **Add connection…** for a new one, then **Browse…**.
 
 - **In the projects list:** The folder shows after the host, as `scp` writes it (`droplet:~/app`). **Copy path** copies it in that form too.
 - **In the terminal UI:** Type `droplet:~/app` when it asks for a folder (**p**), or start it with that: `terminalrooster-tui droplet:~/app`.
@@ -13,7 +22,8 @@ In **New project**, type the host in **Computer** the way `ssh` takes it: a name
 ## What it needs
 
 - **SSH to that computer.** Terminal Rooster runs your own `ssh` with your `~/.ssh/config`, so the users, ports, keys, and jump hosts set there apply.
-- **A Linux or Windows computer.** Terminal Rooster copies a small helper program to `~/.terminalrooster/bin` there the first time; the sidebar says *copying Terminal Rooster's helper there…* while it does. Nothing needs installing, and no port needs opening: everything goes through the one SSH connection, encrypted as SSH does it.
+- **A Linux, macOS, or Windows computer.** Terminal Rooster copies a small helper program to `~/.terminalrooster/bin` there the first time; the sidebar says *copying Terminal Rooster's helper there…* while it does. Nothing needs installing, and no port needs opening: everything goes through the one SSH connection, encrypted as SSH does it.
+- **On a Mac, Remote Login:** Turn it on in **System Settings → General → Sharing**. The helper needs macOS 11 or newer.
 - **On Windows, its OpenSSH server.** The shell SSH starts there may be cmd (as it comes), PowerShell, or Git Bash. Terminals there start PowerShell unless the project names another shell.
 
 ### Logging in
@@ -29,10 +39,12 @@ When SSH needs something from you to log in, Terminal Rooster asks in the same s
 
 The helper Terminal Rooster copies comes with it, one per system:
 
-- **For Linux:** The Linux packages bring one built for any 64-bit Intel or AMD Linux. A build of your own uses the one `cargo xtask remote` makes (see [Development](development.md#the-helper-for-remote-hosts)); without it, Terminal Rooster on Linux copies itself, which only runs on a Linux like the one it was built on.
-- **For Windows:** The Windows installer brings `terminalrooster-remote.exe`, next to the app.
+- **The Windows installer** brings those for Linux and macOS (each for Intel or AMD and for ARM processors) and for Windows (Intel or AMD).
+- **The Linux packages** bring the one for Linux on the processor they are for.
 
-Neither brings the other's yet: Terminal Rooster on Windows has no helper for a Linux computer, and on Linux none for a Windows one. Put `terminalrooster-remote` on that computer's `PATH` then (from a package for its system, or built there with `cargo build --release -p termroost-remote`), and it is started from there. If a computer can't run what it gets, the sidebar says so.
+If you built Terminal Rooster yourself, it may have only the one for its own system. When a host needs another, Terminal Rooster offers to build it, and connects once that's done. **Settings → Remote hosts** shows which are missing, and builds them too. Building installs what it needs first: see [Development](development.md#the-helper-for-remote-hosts).
+
+Where there is no helper for a computer and none can be built, put `terminalrooster-remote` on that computer's `PATH` (from a package for its system, or built there with `cargo build --release -p termroost-remote`), and it is started from there. If a computer can't run what it gets, the sidebar says so.
 
 ## While you work
 

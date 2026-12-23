@@ -56,29 +56,31 @@ Three tests do nothing unless asked: `code_map::links::tests::a_real_project` ma
 
 ## The helper for remote hosts
 
-`cargo xtask remote` builds `terminalrooster-remote` for Linux with musl, linked statically, into `target/x86_64-unknown-linux-musl/release/`. A build of the app finds it there and copies it to hosts, so it runs on any 64-bit Linux, whatever its C library. It needs the Rust target and a C compiler for the bundled SQLite:
+`cargo xtask remote` builds `terminalrooster-remote` for the computers the app copies it to, into `target/<target>/release/`, where a build of the app finds them:
+
+| For | Target | Runs on |
+|---|---|---|
+| Linux | `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl` | Any 64-bit Linux of that processor: it is static, whatever the C library there |
+| macOS | `x86_64-apple-darwin`, `aarch64-apple-darwin` | macOS 11 and newer |
+| Windows | `x86_64-pc-windows-gnu` | Windows on Intel and AMD (not built on Windows, where the app's own build makes one) |
 
 ```sh
-rustup target add x86_64-unknown-linux-musl
-sudo apt install musl-tools        # or have clang: xtask then uses it with this system's headers
-cargo xtask remote
+cargo xtask remote --setup    # installs what is missing first
+cargo xtask remote            # only builds, and says what is missing
 ```
 
-On macOS, which has no Linux headers for SQLite, it builds the helpers for both processors (`x86_64` and `aarch64`, as servers have either) with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild):
+They are built with [zig](https://ziglang.org) and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), as the bundled SQLite needs a C compiler and linker for each system. `--setup` installs both (zig with winget or Homebrew) and the Rust targets. The app runs the same command when you click **Build the helper** for a host, or **Build** in **Settings → Remote hosts**; it can while it runs from this repository's `target/`.
 
-```sh
-brew install zig cargo-zigbuild
-rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
-cargo xtask remote
-```
+- **On Linux**, install zig yourself: not every distribution packages it. Without it, only the helper for Linux on this processor is built, with `musl-tools` or clang (xtask then uses this system's headers). The packages bring only that one.
+- **For macOS** zig has no frameworks. `xtask/macos-stubs` names the functions the helper uses of three of them, which is all the linker needs. If a new dependency uses another, the link fails with `undefined symbol: _Name`: add the name there. On a Mac, Apple's own are used.
 
-Without it, the app copies itself (or the `terminalrooster-remote` next to it), which needs a C library at least as new as this computer's: fine for hosts like it, not for older ones. A build on macOS can only be copied to Macs, so Linux hosts need the helper built as above. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, and `TERMINALROOSTER_SSH` the `ssh` to run. The packages bring the static helper in `/usr/lib/terminalrooster`.
+Without it, the app copies itself (or the `terminalrooster-remote` next to it), which needs a C library at least as new as this computer's: fine for hosts like it, not for older ones. It can only be copied to computers with this one's system, so others need the helpers built as above. `TERMINALROOSTER_REMOTE_BINARY` picks the file to copy, and `TERMINALROOSTER_SSH` the `ssh` to run. The packages bring the static helper in `/usr/lib/terminalrooster`.
 
 For a Windows host the helper is `terminalrooster-remote.exe`: a build on Windows puts it next to the app (`cargo build` builds both), where the app finds it, and the installer brings it. `cargo xtask package windows` builds the installer's by itself, with the C runtime linked in (into `target/remote-static/`), so a host needs nothing installed for it; the one a plain `cargo build` makes needs the Visual C++ runtime there. The app itself is not copied there (a release build has no console). A helper built for another system is found by its name next to the app, `terminalrooster-remote-<linux|windows>-<processor>` (`.exe` for Windows), or in that target's folder under `target/`.
 
 What `ssh` is given to run on a host is run by the login shell there, whichever it is, so it is asked in one of two ways (`remote::bootstrap`): through `sh`, which every POSIX shell can start, or as `powershell -EncodedCommand …`, which cmd and PowerShell both take as it is. A host is asked the first way, and the second if its shell failed on that; once connected it has said which system it runs, and is asked the way that fits.
 
-What a host does for the app lives in the core, where its helper has it too: `files` (listings, reading and writing, `files::moves`), `search`, and `git`. A request may open a channel for what comes as it happens (a terminal's output, a search's matches). The helper also passes two things the other way: what git and ssh ask there (`askpass`), and the tool calls of agents there (`mcp`). `remote::wire::VERSION` changes with the messages.
+What a host does for the app lives in the core, where its helper has it too: `files` (listings, reading and writing, `files::moves`), `search`, and `git`. A request may open a channel for what comes as it happens (a terminal's output, a search's matches). The helper also passes two things the other way: what git and ssh ask there (`askpass`), and the tool calls of agents there (`mcp`). `remote::wire::VERSION` changes with the messages, and helper files carry it as a mark: one built for another version is passed over, so build the helpers again after changing it.
 
 `tests/remote.rs` runs the protocol end to end without SSH (the core's `remote::Transport::Command` starts the helper directly). `crates/termroost-remote/tests/ssh.rs` starts the helper program itself the way a host does: it stands in for `ssh`, and runs what it is given with this computer's shells (`sh`; on Windows cmd, PowerShell, and Git's `sh` when there is one), in a home folder of its own. Neither meets a real SSH server. For SSH itself, an `sshd` of your own on a spare port, with a `~/.ssh/config`-style file passed by a small `TERMINALROOSTER_SSH` wrapper (`exec ssh -F that-file "$@"`), works with the `remote` example.
 
@@ -107,10 +109,11 @@ Packages are written to `dist/`. Locally built binaries require a glibc version 
 
 ## Packaging (Windows)
 
-The Windows installer is built with [NSIS](https://nsis.sourceforge.io) from `packaging/windows/terminalrooster.nsi`. It installs `terminalrooster.exe`, license files, Start menu and desktop shortcuts, and an **Apps** uninstaller entry.
+The Windows installer is built with [NSIS](https://nsis.sourceforge.io) from `packaging/windows/terminalrooster.nsi`. It installs `terminalrooster.exe`, the helpers for remote hosts (Windows, Linux, and macOS), license files, Start menu and desktop shortcuts, and an **Apps** uninstaller entry.
 
 ```powershell
 winget install NSIS.NSIS    # first time only (or point MAKENSIS to makensis.exe)
+cargo xtask remote --setup  # first time only, for the helpers for remote hosts (see above)
 cargo xtask package windows
 ```
 

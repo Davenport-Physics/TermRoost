@@ -6,12 +6,11 @@
 //! which the front end can run from here: with `--setup` it first installs
 //! what that needs (zig, cargo-zigbuild and Rust's targets).
 
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use super::bootstrap::{self, Binary, system_of};
+use crate::session::shell::ShellCommand;
 
 /// The systems and processors there are helpers for, as
 /// [`std::env::consts`] names them.
@@ -47,7 +46,7 @@ pub struct Helper {
     pub os: &'static str,
     pub processor: &'static str,
     pub here: bool,
-    /// Whether [`build`] makes it.
+    /// Whether [`build_command`] makes it.
     pub can_build: bool,
 }
 
@@ -65,7 +64,7 @@ pub fn for_hosts() -> Vec<Helper> {
     SYSTEMS.into_iter().map(one).collect()
 }
 
-/// Whether [`build`] makes a helper for a host that says it is `system`
+/// Whether [`build_command`] makes a helper for a host that says it is `system`
 /// (see [`super::RemoteStatus::NoHelper`]).
 pub fn can_build(system: &str) -> bool {
     let (os, arch) = system_of(system);
@@ -116,16 +115,19 @@ pub(crate) fn none_for(host: &str, system: &str) -> String {
     }
 }
 
-/// Builds the helpers for other computers from this program's sources, after
-/// installing what that needs. Takes minutes the first time. `line` gets
-/// each line it says.
-pub fn build(line: &dyn Fn(&str)) -> Result<(), String> {
+/// What builds the helpers for other computers from this program's sources,
+/// after installing what that needs, and the folder to run it in. Takes
+/// minutes the first time. [`built`] says what came of it.
+pub fn build_command() -> Result<(ShellCommand, PathBuf), String> {
     let sources = sources().ok_or("Terminal Rooster's sources aren't on this computer")?;
-    let mut command = Command::new(cargo());
-    command.args(["xtask", "remote", "--setup"]).current_dir(sources);
-    run(command, line)?;
-    let lacking = for_hosts().into_iter().find(|h| !h.here && h.can_build);
-    match lacking {
+    let args = ["xtask", "remote", "--setup"].map(str::to_owned).to_vec();
+    Ok((ShellCommand { program: cargo().to_string_lossy().into_owned(), args }, sources.to_path_buf()))
+}
+
+/// Whether the helpers are here, once [`build_command`] ran to its end.
+/// Reads each: not for the GUI thread.
+pub fn built() -> Result<(), String> {
+    match for_hosts().into_iter().find(|h| !h.here && h.can_build) {
         // Built, and left out for the version it speaks.
         Some(_) => Err("The helpers were built from newer sources than this Terminal Rooster. Build and start \
                         it again too."
@@ -144,47 +146,6 @@ fn cargo() -> PathBuf {
     let home = std::env::var_os("CARGO_HOME").map(PathBuf::from);
     let home = home.or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".cargo")));
     home.map(|home| home.join("bin").join(&name)).filter(|cargo| cargo.is_file()).unwrap_or(name.into())
-}
-
-/// Runs `command` to its end, handing `line` what it writes. Fails with what
-/// it said was wrong.
-fn run(mut command: Command, line: &dyn Fn(&str)) -> Result<(), String> {
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    bootstrap::no_window(&mut command);
-    let program = command.get_program().to_string_lossy().into_owned();
-    let mut child = command.spawn().map_err(|e| format!("can't run {program}: {e}"))?;
-    let (tx, rx) = mpsc::channel();
-    let outputs: [Option<Box<dyn Read + Send>>; 2] =
-        [child.stdout.take().map(|o| Box::new(o) as _), child.stderr.take().map(|e| Box::new(e) as _)];
-    for output in outputs.into_iter().flatten() {
-        let tx = tx.clone();
-        std::thread::spawn(move || {
-            for text in BufReader::new(output).split(b'\n').map_while(Result::ok) {
-                let text = String::from_utf8_lossy(&text);
-                // A line drawn over (a download's progress) is what it was last.
-                let text = text.trim_end().rsplit('\r').next().unwrap_or("").trim_end().to_owned();
-                if !text.is_empty() && tx.send(text).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-    drop(tx);
-    let (mut last, mut errors) = (String::new(), Vec::new());
-    for text in rx {
-        tracing::info!("helper build: {text}");
-        line(&text);
-        if let Some(error) = text.strip_prefix("error: ") {
-            errors.push(error.to_owned());
-        }
-        last = text;
-    }
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if status.success() {
-        return Ok(());
-    }
-    // The first is what went wrong; those after it say what came of that.
-    Err(errors.into_iter().next().or(Some(last).filter(|l| !l.is_empty())).unwrap_or(format!("{program}: {status}")))
 }
 
 #[cfg(test)]
@@ -225,19 +186,11 @@ mod tests {
     }
 
     #[test]
-    fn a_build_says_what_it_does_and_what_went_wrong() {
-        let shell = |script: &str| {
-            let mut command = if cfg!(windows) { Command::new("cmd") } else { Command::new("sh") };
-            command.arg(if cfg!(windows) { "/c" } else { "-c" }).arg(script);
-            command
-        };
-        let said = std::cell::RefCell::new(Vec::new());
-        let line = |text: &str| said.borrow_mut().push(text.to_owned());
-        assert_eq!(run(shell("echo one&& echo two"), &line), Ok(()));
-        assert_eq!(said.take(), ["one", "two"]);
-        let failed = run(shell("echo error: no zig&& echo error: cargo failed&& exit 3"), &line);
-        assert_eq!(failed, Err("no zig".into()));
-        assert_eq!(run(shell("echo just this&& exit 3"), &line), Err("just this".into()));
-        assert!(run(Command::new("no-such-program-here"), &line).unwrap_err().contains("can't run"));
+    fn the_helpers_are_built_in_the_sources() {
+        // This test runs from the target folder.
+        let (command, dir) = build_command().unwrap();
+        assert!(command.program.contains("cargo"), "{}", command.program);
+        assert_eq!(command.args, ["xtask", "remote", "--setup"]);
+        assert!(dir.join("xtask/src/main.rs").is_file(), "{}", dir.display());
     }
 }

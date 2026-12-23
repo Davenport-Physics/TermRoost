@@ -16,6 +16,7 @@ use crate::files::FilesMsg;
 use crate::groups::Row;
 use crate::icons::{Icon, icon};
 use crate::keymap::Keymap;
+use crate::remote_helpers::TERMINAL_DIALOG_WIDTH;
 use crate::sidebar::muted_text;
 use crate::terminal_view::{KeyboardFocus, TerminalView};
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_TITLE, Tone};
@@ -31,6 +32,8 @@ pub(crate) struct DialogParts<'a> {
     pub closable: bool,
     /// What the ✕ (and a click outside, where allowed) does.
     pub cancel: Message,
+    /// How wide it is, if not as wide as the dialog usually is.
+    pub width: Option<f32>,
 }
 
 impl<'a> DialogParts<'a> {
@@ -41,7 +44,14 @@ impl<'a> DialogParts<'a> {
             buttons: Vec::new(),
             closable: true,
             cancel: Message::DialogCancel,
+            width: None,
         }
+    }
+
+    /// Makes room for a helper's build, if it shows one (`yes`).
+    pub fn with_build(mut self, yes: bool) -> Self {
+        self.width = yes.then_some(TERMINAL_DIALOG_WIDTH);
+        self
     }
 
     /// Makes the ✕ send `cancel` instead of closing `App::dialog`.
@@ -519,12 +529,13 @@ impl App {
         };
         // The worktree, remote and branch lists need room for a path, URL or
         // branch and its buttons.
-        let width = match dialog {
+        let usual = match dialog {
             Dialog::Worktree(_) | Dialog::Remotes(_) | Dialog::EditorShortcuts => 620.0,
             Dialog::Archive { .. } | Dialog::AllTasks | Dialog::Connections(_) => 560.0,
             Dialog::Branches(_) => 680.0,
             _ => 500.0,
         };
+        let width = parts.width.unwrap_or(usual);
         // A click beside it would lose a task typed in.
         modal(parts, width, !matches!(dialog, Dialog::Mythos(_)))
     }

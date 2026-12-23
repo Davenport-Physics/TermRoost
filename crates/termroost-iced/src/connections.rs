@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use iced::widget::{Row, column, container, operation, row, text, tooltip};
 use iced::{Alignment, Element, Length, Task};
 use termroost_core::remote::RemoteStatus;
+use termroost_core::remote::helpers::can_build;
 use termroost_core::{Command, ConnectionId, SshConnection};
 
 use crate::app::{App, DIALOG_FIRST_INPUT, Dialog, Message};
@@ -183,6 +184,14 @@ impl App {
 
     pub(crate) fn view_connections<'a>(&'a self, f: &'a ConnectionsForm) -> DialogParts<'a> {
         let s = self.core.state();
+        // Once, whichever of them wait for it.
+        let build = self.helper_build().filter(|_| {
+            let waits = |c: &SshConnection| {
+                matches!(self.core.remote_status(&c.host), RemoteStatus::NoHelper { .. } | RemoteStatus::Connecting)
+            };
+            self.helpers.is_building() || s.connections.iter().any(waits)
+        });
+        let builds = build.is_some();
         let mut col = column![].spacing(18);
         if s.connections.is_empty() {
             col = col.push(muted_text("Connect to another computer over SSH to make projects on it."));
@@ -192,8 +201,9 @@ impl App {
                 _ => self.connection_row(c),
             });
             let list = ui::scroll(ui::framed(rows)).height(Length::Shrink);
-            col = col.push(container(list).max_height(340));
+            col = col.push(container(list).max_height(if builds { 160 } else { 340 }));
         }
+        col = col.push(build);
 
         let mut add = column![
             text("Add a connection").size(13).font(SEMIBOLD),
@@ -240,6 +250,7 @@ impl App {
         let can_add = !f.host.trim().is_empty();
         let close = if f.back.is_some() { "Back" } else { "Close" };
         DialogParts::new("SSH connections", col)
+            .with_build(builds && self.helpers.has_terminal())
             .button(ui::secondary(close).on_press(Message::DialogCancel))
             .button(ui::primary("Add connection").on_press_maybe(can_add.then(|| msg(ConnectionsMsg::Add))))
     }
@@ -255,6 +266,9 @@ impl App {
             RemoteStatus::Connected => Some(("Connected", Tone::Success)),
             RemoteStatus::Lost => Some(("Connection lost", Tone::Warning)),
             RemoteStatus::Failed(_) => Some(("Can't connect", Tone::Danger)),
+            RemoteStatus::NoHelper { system, .. } if self.helpers.is_building() && can_build(system) => {
+                Some(("Building the helper", Tone::Neutral))
+            }
             RemoteStatus::NoHelper { .. } => Some(("Needs a helper", Tone::Warning)),
         };
         let mut name = row![text(c.label()).size(13).font(SEMIBOLD)].spacing(6).align_y(Alignment::Center);
@@ -286,6 +300,8 @@ impl App {
                 let note = container(ui::note_text(Tone::Danger, why)).width(Length::Fill);
                 Some(row![note, again].spacing(8).align_y(Alignment::Center).into())
             }
+            // Its build is under the list.
+            RemoteStatus::NoHelper { system, .. } if self.helpers.has_build() && can_build(&system) => None,
             RemoteStatus::NoHelper { .. } => self.missing_helper(&c.host),
             _ => None,
         };

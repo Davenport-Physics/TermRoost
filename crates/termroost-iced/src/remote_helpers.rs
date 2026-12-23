@@ -1,16 +1,26 @@
 //! The helpers Terminal Rooster copies to SSH hosts. One built from its
 //! sources may have only its own system's: the others are built from here,
 //! after installing what that takes, wherever a host turns out to need one,
-//! or in Settings.
+//! or in Settings. The build runs in a terminal shown there.
 
-use iced::widget::{column, container, row, space, text};
+use std::path::Path;
+
+use iced::widget::{column, container, operation, row, space, text};
 use iced::{Alignment, Element, Length, Task};
 use termroost_core::remote::RemoteStatus;
 use termroost_core::remote::helpers::{self, Helper};
+use termroost_core::session::shell::ShellCommand;
+use termroost_core::{GridSize, PaneId, TerminalHandle};
 
 use crate::app::{App, Message};
-use crate::theme::{self, MONO, TEXT, TEXT_SM, Tone};
+use crate::terminal_view::{self, TerminalView};
+use crate::theme::{self, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::ui;
+
+/// How tall the build's terminal is.
+const TERMINAL_HEIGHT: f32 = 260.0;
+/// How wide a dialog is that has it: enough for cargo's lines.
+pub(crate) const TERMINAL_DIALOG_WIDTH: f32 = 820.0;
 
 /// What building them does on this computer.
 const TAKES: &str = if cfg!(target_os = "linux") {
@@ -20,6 +30,9 @@ const TAKES: &str = if cfg!(target_os = "linux") {
     "It is built from Terminal Rooster's sources, which takes a few minutes. zig, cargo-zigbuild and Rust's targets \
      for other systems are installed first if they're missing."
 };
+
+/// What Settings says they are.
+pub(crate) const HELPERS: &str = "Copied to another computer when you connect to it.";
 
 #[derive(Debug, Default)]
 pub struct Helpers {
@@ -32,24 +45,34 @@ pub struct Helpers {
 enum Build {
     #[default]
     Idle,
-    /// Under way, and what it said last.
-    Running(String),
-    Failed(String),
+    /// Under way in this terminal, or what it made is being looked at.
+    Running(TerminalHandle),
+    /// Why, and the terminal, if it got as far as that.
+    Failed(String, Option<TerminalHandle>),
 }
 
 #[derive(Clone, Debug)]
 pub enum HelpersMsg {
     Look,
     Looked(Vec<Helper>),
+    /// Builds them, again if that failed.
     Build,
-    Said(String),
     Built(Result<(), String>),
 }
 
-impl HelpersMsg {
-    /// Whether to log it here: the core logs what a build says.
-    pub fn loggable(&self) -> bool {
-        !matches!(self, HelpersMsg::Said(_))
+impl Helpers {
+    /// Whether there is a build to show: one under way, or one that failed.
+    pub fn has_build(&self) -> bool {
+        !matches!(self.build, Build::Idle)
+    }
+
+    pub fn is_building(&self) -> bool {
+        matches!(self.build, Build::Running(_))
+    }
+
+    /// Whether that build has a terminal, which needs room.
+    pub fn has_terminal(&self) -> bool {
+        matches!(self.build, Build::Running(_) | Build::Failed(_, Some(_)))
     }
 }
 
@@ -71,34 +94,69 @@ impl App {
             }
             HelpersMsg::Looked(found) => self.helpers.known = Some(found),
             HelpersMsg::Build => {
-                if matches!(self.helpers.build, Build::Running(_)) {
+                if self.helpers.is_building() {
                     return Task::none();
                 }
-                self.helpers.build = Build::Running(String::new());
-                let (tx, rx) = async_channel::unbounded();
-                std::thread::spawn(move || {
-                    let built = helpers::build(&|line| {
-                        let _ = tx.send_blocking(HelpersMsg::Said(line.to_owned()));
-                    });
-                    let _ = tx.send_blocking(HelpersMsg::Built(built));
-                });
-                return Task::run(rx, msg);
-            }
-            HelpersMsg::Said(line) => {
-                if let Build::Running(last) = &mut self.helpers.build {
-                    *last = line;
+                self.close_build();
+                match helpers::build_command() {
+                    Ok((command, dir)) => return self.run_build(command, &dir),
+                    Err(e) => self.helpers.build = Build::Failed(e, None),
                 }
             }
             HelpersMsg::Built(Ok(())) => {
-                self.helpers.build = Build::Idle;
+                self.close_build();
                 return Task::batch([self.update_helpers(HelpersMsg::Look), self.connect_with_helper()]);
             }
             HelpersMsg::Built(Err(e)) => {
                 tracing::warn!(error = %e, "building the helpers failed");
-                self.helpers.build = Build::Failed(e);
+                let terminal = match std::mem::take(&mut self.helpers.build) {
+                    Build::Running(terminal) => Some(terminal),
+                    _ => None,
+                };
+                self.helpers.build = Build::Failed(e, terminal);
             }
         }
         Task::none()
+    }
+
+    /// Runs `command` in `dir`, in a terminal that gets the keyboard.
+    fn run_build(&mut self, command: ShellCommand, dir: &Path) -> Task<Message> {
+        match self.core.open_program_terminal(dir, command, Vec::new(), GridSize::default()) {
+            Ok(terminal) => {
+                let id = terminal_view::widget_id(terminal.pane());
+                self.helpers.build = Build::Running(terminal);
+                operation::focus(id)
+            }
+            Err(e) => {
+                self.helpers.build = Build::Failed(format!("Can't run cargo: {e}"), None);
+                Task::none()
+            }
+        }
+    }
+
+    /// Lets go of the last build, and its terminal.
+    fn close_build(&mut self) {
+        if let Build::Running(terminal) | Build::Failed(_, Some(terminal)) = std::mem::take(&mut self.helpers.build) {
+            self.core.close_scratch_terminal(terminal.pane());
+        }
+    }
+
+    /// `pane`'s program ended: if that was the build, sees what came of it.
+    pub(crate) fn build_exited(&mut self, pane: PaneId, code: Option<i32>) -> Option<Task<Message>> {
+        if !matches!(&self.helpers.build, Build::Running(terminal) if terminal.pane() == pane) {
+            return None;
+        }
+        if code != Some(0) {
+            // Its terminal says why.
+            return Some(self.update_helpers(HelpersMsg::Built(Err("The build failed.".into()))));
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(helpers::built());
+        });
+        Some(Task::perform(async move { rx.recv().await.unwrap_or_else(|e| Err(e.to_string())) }, |built| {
+            msg(HelpersMsg::Built(built))
+        }))
     }
 
     /// Connects to the hosts that lacked a helper.
@@ -115,62 +173,76 @@ impl App {
     }
 
     /// For a host there is no helper for: says so, with a button to build
-    /// one where that can be done.
+    /// one where that can be done, or the build.
     pub(crate) fn missing_helper<'a>(&'a self, host: &str) -> Option<Element<'a, Message>> {
-        let RemoteStatus::NoHelper { system, why } = self.core.remote_status(host) else { return None };
-        if !helpers::can_build(&system) {
-            return Some(ui::note_text(Tone::Danger, why));
+        match self.core.remote_status(host) {
+            RemoteStatus::NoHelper { system, .. } if helpers::can_build(&system) => {
+                Some(self.helper_build().unwrap_or_else(|| self.helper_offer(self.host_label(host), &system)))
+            }
+            RemoteStatus::NoHelper { why, .. } => Some(ui::note_text(Tone::Danger, why)),
+            // Hosts with projects are tried every so often, also meanwhile.
+            RemoteStatus::Connecting => self.helper_build(),
+            _ => None,
         }
-        Some(self.helper_offer(self.host_label(host), &system))
     }
 
-    /// The offer to build the helper `label` needs, and how that goes.
+    /// The offer to build the helper `label` needs.
     fn helper_offer(&self, label: &str, system: &str) -> Element<'_, Message> {
-        let body = match &self.helpers.build {
-            Build::Running(line) => column![
-                text("Building the helper… It connects when that's done.").size(TEXT),
-                text(line).size(12).font(MONO).wrapping(text::Wrapping::None),
-            ]
-            .spacing(6),
-            Build::Idle => column![
-                text(format!("{label} runs {system}. Terminal Rooster needs a helper there, and has none for it yet."))
-                    .size(TEXT),
-                text(TAKES).size(TEXT_SM).style(ui::muted),
-                build_button("Build the helper"),
-            ]
-            .spacing(8),
-            Build::Failed(e) => {
-                column![text(format!("The helper could not be built: {e}")).size(TEXT), build_button("Try again")]
-                    .spacing(8)
+        let offer = column![
+            text(format!("{label} runs {system}. Terminal Rooster needs a helper there, and has none for it yet."))
+                .size(TEXT),
+            text(TAKES).size(TEXT_SM).style(ui::muted),
+            build_button("Build the helper"),
+        ]
+        .spacing(8);
+        ui::note(Tone::Warning, offer)
+    }
+
+    /// The build, if there is one to show: its terminal, and why it failed.
+    /// It goes in one place at a time, as a terminal has one size.
+    pub(crate) fn helper_build(&self) -> Option<Element<'_, Message>> {
+        let (head, terminal): (Element<'_, Message>, _) = match &self.helpers.build {
+            Build::Idle => return None,
+            Build::Running(terminal) => {
+                (text("Building the helpers").size(TEXT_SM).font(SEMIBOLD).style(ui::muted).into(), Some(terminal))
+            }
+            Build::Failed(why, terminal) => {
+                let note = container(ui::note_text(Tone::Danger, why)).width(Length::Fill);
+                (row![note, build_button("Try again")].spacing(8).align_y(Alignment::Center).into(), terminal.as_ref())
             }
         };
-        let tone = if matches!(self.helpers.build, Build::Failed(_)) { Tone::Danger } else { Tone::Warning };
-        ui::note(tone, container(body).width(Length::Fill).clip(true))
+        let terminal = terminal.map(|terminal| {
+            let view = TerminalView::new(
+                terminal.clone(),
+                self.keymap.clone(),
+                self.keyboard_focus.clone(),
+                !self.asks.open(),
+                self.prefs.font_size,
+                Message::Noop,
+                msg(HelpersMsg::Build),
+            );
+            container(view.runs_command(true)).padding(1).height(TERMINAL_HEIGHT).style(theme::terminal_frame)
+        });
+        Some(column![head].push(terminal).spacing(8).into())
     }
 
     /// What Settings says about the helpers, and its button to build them.
     pub(crate) fn helpers_setting(&self) -> (String, Element<'_, Message>) {
-        let about = "Copied to another computer when you connect to it.";
+        let about = HELPERS.to_owned();
         let nothing = || space::horizontal().width(0).into();
-        if let Build::Running(line) = &self.helpers.build {
-            return (format!("Building… {line}"), nothing());
+        if self.helpers.is_building() {
+            return (about, ui::badge("Building", Tone::Neutral));
         }
-        let Some(known) = &self.helpers.known else { return (about.to_owned(), nothing()) };
+        let Some(known) = &self.helpers.known else { return (about, nothing()) };
         let missing = missing(known);
         if missing.is_empty() {
-            return (about.to_owned(), ui::badge("Ready", Tone::Success));
+            return (about, ui::badge("Ready", Tone::Success));
         }
         let about = format!("{about} There is none for {missing} yet.");
         if !known.iter().any(|h| !h.here && h.can_build) {
             return (about, nothing());
         }
-        match &self.helpers.build {
-            Build::Failed(e) => {
-                let note = container(ui::note_text(Tone::Danger, e)).max_width(320);
-                (about, row![note, build_button("Try again")].spacing(12).align_y(Alignment::Center).into())
-            }
-            _ => (format!("{about} {TAKES}"), build_button("Build")),
-        }
+        (format!("{about} {TAKES}"), build_button("Build"))
     }
 }
 
@@ -197,40 +269,96 @@ fn build_button<'a>(label: &'a str) -> Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
-    use iced::widget::container;
+    use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::connections::tests::{app_in, shot_of, shows, simulator_of};
+    use crate::connections::tests::{app_in, shot, shot_of, shows, simulator_of};
 
     fn helper(os: &'static str, processor: &'static str, here: bool) -> Helper {
         Helper { os, processor, here, can_build: true }
     }
 
+    /// Starts a build that does what `script` says, in place of the real one.
+    fn build(app: &mut App, dir: &Path, script: &str) {
+        let (program, flag) = if cfg!(windows) { ("cmd", "/c") } else { ("sh", "-c") };
+        let command = ShellCommand { program: program.into(), args: vec![flag.into(), script.into()] };
+        let _ = app.run_build(command, dir);
+    }
+
+    /// Hands the app what its terminals say, until `done`.
+    fn wait_until(app: &mut App, done: impl Fn(&App) -> bool) {
+        let events = app.core.events();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done(app) {
+            assert!(Instant::now() < deadline, "{:?}", app.helpers.build);
+            while let Ok(event) = events.try_recv() {
+                let _ = app.update(Message::Core(event));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn says(app: &App, text: &str) -> bool {
+        match &app.helpers.build {
+            Build::Running(terminal) | Build::Failed(_, Some(terminal)) => {
+                terminal.with_content(|c| c.text().contains(text))
+            }
+            _ => false,
+        }
+    }
+
     #[test]
-    fn a_missing_helper_is_offered_and_built() {
+    fn a_missing_helper_is_offered() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_in(dir.path());
+        let view = || container(app.helper_offer("Work box", "Linux x86_64")).width(520).padding(20).into();
+        shot_of(&app, view(), "offer");
+        assert!(simulator_of(view()).find("Build the helper").is_ok());
+        assert!(app.helper_build().is_none());
+    }
+
+    #[test]
+    fn a_helper_is_built_in_a_terminal() {
         let dir = tempfile::tempdir().unwrap();
         let mut app = app_in(dir.path());
-        let offer = |app: &App, name: &str, says: &[&str]| {
-            let view = || container(app.helper_offer("Work box", "Linux x86_64")).width(520).padding(20).into();
-            shot_of(app, view(), name);
-            for says in says {
-                assert!(simulator_of(view()).find(*says).is_ok(), "{name}: {says}");
-            }
-        };
-        offer(&app, "offer", &["Build the helper"]);
-        // (Set here: the message would start a build.)
-        app.helpers.build = Build::Running(String::new());
-        let said =
-            "   Compiling libsqlite3-sys v0.35.0 (a line that goes on for longer than there is room in the dialog)";
-        let _ = app.update(msg(HelpersMsg::Said(said.trim().into())));
-        offer(&app, "building", &["Building the helper… It connects when that's done.", said.trim()]);
+        let _ = app.open_connections(Vec::new(), None);
+        // One that goes on until it is told something.
+        let reads = if cfg!(windows) { "set /p told=" } else { "read told" };
+        build(&mut app, dir.path(), &format!("echo Compiling something&& {reads}&& exit 3"));
+        wait_until(&mut app, |app| says(app, "Compiling something"));
+        assert!(shows(&app, "Building the helpers"));
+        shot(&app, "building");
         // Asking again meanwhile starts no second one.
+        let pane = |app: &App| match &app.helpers.build {
+            Build::Running(terminal) | Build::Failed(_, Some(terminal)) => terminal.pane(),
+            other => panic!("{other:?}"),
+        };
+        let first = pane(&app);
         let _ = app.update(msg(HelpersMsg::Build));
-        assert!(matches!(&app.helpers.build, Build::Running(line) if line == said.trim()));
-        let _ = app.update(msg(HelpersMsg::Built(Err("winget could not install zig".into()))));
-        offer(&app, "build-failed", &["The helper could not be built: winget could not install zig", "Try again"]);
+        assert_eq!(pane(&app), first);
+
+        // It failed: what it said stays, and it can be tried again.
+        if let Build::Running(terminal) = &app.helpers.build {
+            terminal.write("\r");
+        }
+        wait_until(&mut app, |app| !app.helpers.is_building());
+        assert!(says(&app, "Compiling something"));
+        // (The host in question is still to be connected to.)
+        let shown = |app: &App, text: &str| simulator_of(app.helper_build().unwrap()).find(text).is_ok();
+        assert!(shown(&app, "The build failed.") && shown(&app, "Try again"));
+
+        // Made, but by newer sources; then as it should be.
+        build(&mut app, dir.path(), "echo Finished");
+        assert_ne!(pane(&app), first);
+        wait_until(&mut app, |app| says(app, "Finished"));
+        let _ = app.update(msg(HelpersMsg::Built(Err("Build and start it again too.".into()))));
+        assert!(shown(&app, "Build and start it again too.") && says(&app, "Finished"));
         let _ = app.update(msg(HelpersMsg::Built(Ok(()))));
-        assert!(matches!(app.helpers.build, Build::Idle));
+        assert!(app.helper_build().is_none());
+
+        let missing = ShellCommand { program: "no-such-program-here".into(), args: Vec::new() };
+        let _ = app.run_build(missing, dir.path());
+        assert!(matches!(&app.helpers.build, Build::Failed(why, None) if why.starts_with("Can't run cargo")));
     }
 
     #[test]
@@ -257,6 +385,15 @@ mod tests {
             app.helpers_setting().0
         );
         shot_of(&app, container(app.remote_section()).width(860).padding(20).into(), "settings-missing");
+        build(&mut app, dir.path(), "echo Compiling something");
+        wait_until(&mut app, |app| says(app, "Compiling something"));
+        shot_of(&app, container(app.remote_section()).width(860).padding(20).into(), "settings-building");
+        // A dialog over the settings has the terminal, not both.
+        assert!(shows(&app, "Building the helpers") && !shows(&app, "Building"));
+        let _ = app.open_connections(Vec::new(), None);
+        assert!(shows(&app, "Building the helpers") && shows(&app, "Building"));
+        let _ = app.update(Message::DialogCancel);
+        let _ = app.update(msg(HelpersMsg::Built(Ok(()))));
         let cannot = Helper { can_build: false, ..helper("macos", "x86_64", false) };
         let _ = app.update(msg(HelpersMsg::Looked(vec![cannot])));
         assert!(!shows(&app, "Build"), "nothing to build it from");

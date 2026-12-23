@@ -1640,7 +1640,6 @@ impl App {
             Message::Search(msg) => !msg.loggable(),
             Message::Mythos(msg) => !msg.loggable(),
             Message::Project(msg) => !msg.loggable(),
-            Message::Helpers(msg) => !msg.loggable(),
             _ => false,
         };
         if !quiet {
@@ -1652,6 +1651,11 @@ impl App {
                 // A terminal editor quit: its file closes.
                 if let Event::ProcessExited { pane, code } = ev
                     && let Some(task) = self.editor_exited(pane, code)
+                {
+                    return task;
+                }
+                if let Event::ProcessExited { pane, code } = ev
+                    && let Some(task) = self.build_exited(pane, code)
                 {
                     return task;
                 }

@@ -424,15 +424,20 @@ impl App {
         if let Some(host) = f.host.as_deref().filter(|_| f.checking) {
             col = col.push(muted_text(self.asking(host)));
         }
+        let mut builds = false;
         if let Some(e) = &f.error {
             col = col.push(match f.host.as_deref().and_then(|host| self.missing_helper(host)) {
-                Some(missing) => missing,
+                Some(missing) => {
+                    builds = self.helpers.has_terminal();
+                    missing
+                }
                 None => ui::note_text(Tone::Danger, e),
             });
         }
         let title = if f.editing.is_some() { "Edit project" } else { "New project" };
         let confirm = if f.editing.is_some() { "Save" } else { "Create" };
         DialogParts::new(title, col)
+            .with_build(builds)
             .button(ui::secondary("Cancel").on_press(Message::DialogCancel))
             .button(ui::primary(confirm).on_press_maybe((!f.checking).then_some(Message::DialogSubmit)))
     }
@@ -493,8 +498,11 @@ impl App {
         let mut col = column![path, bar].spacing(10);
         // Why there is no list, in its place; or that what was typed isn't
         // there, over the one that is.
+        let mut builds = false;
         if let Some(e) = &b.error {
-            col = col.push(self.missing_helper(host).unwrap_or_else(|| {
+            let missing = self.missing_helper(host);
+            builds = missing.is_some() && self.helpers.has_terminal();
+            col = col.push(missing.unwrap_or_else(|| {
                 let again = b
                     .listed
                     .is_none()
@@ -508,6 +516,7 @@ impl App {
         }
         let ready = b.listed.is_some() && b.reading.is_none();
         DialogParts::new(format!("Folder on {}", self.host_label(host)), col)
+            .with_build(builds)
             .button(ui::secondary("Back").on_press(Message::DialogCancel))
             .button(ui::primary("Choose this folder").on_press_maybe(ready.then(|| msg(ProjectMsg::Choose))))
     }

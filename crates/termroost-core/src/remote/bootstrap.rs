@@ -733,7 +733,7 @@ pub(crate) fn find_binaries() -> Vec<Binary> {
 }
 
 /// Keeps a console program from opening a window of its own on Windows.
-pub(crate) fn no_window(command: &mut Command) {
+fn no_window(command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;

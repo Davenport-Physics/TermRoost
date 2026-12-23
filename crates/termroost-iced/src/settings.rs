@@ -29,6 +29,7 @@ use crate::keymap::{Action, Combo, EDITOR_GROUP, Scope};
 use crate::meter::MeterMsg;
 use crate::notify::{Category, Level};
 use crate::recent::{self, RecentMsg};
+use crate::remote_helpers::HELPERS;
 use crate::sidebar::muted_text;
 use crate::theme::{self, MONO, SEMIBOLD, TEXT, TEXT_SM, Tone};
 use crate::themes::{ANSI_NAMES, ColorField, Hex, ThemeDef};
@@ -1055,8 +1056,15 @@ impl App {
             n => format!("{n} connections."),
         };
         let open = ui::small("Manage…", theme::button_secondary).on_press(Message::Connections(ConnectionsMsg::Open));
-        let (about, build) = self.helpers_setting();
-        settings_card(vec![setting("SSH connections", Some(count), open), setting("Helpers", Some(about), build)])
+        // A dialog over this shows the build itself.
+        let helpers = match self.helper_build().filter(|_| self.dialog.is_none()) {
+            Some(build) => stacked("Helpers", Some(HELPERS.to_owned()), build),
+            None => {
+                let (about, build) = self.helpers_setting();
+                setting("Helpers", Some(about), build)
+            }
+        };
+        settings_card(vec![setting("SSH connections", Some(count), open), helpers])
     }
 
     /// Dropdown of the installed shells, showing the one `input` (or, when it

@@ -1,6 +1,6 @@
 //! The terminal area: header plus the split pane grid of the visible tab.
 
-use iced::widget::{center, column, container, pane_grid, pick_list, row, space, stack, text, tooltip};
+use iced::widget::{center, column, container, pane_grid, pick_list, responsive, row, space, stack, text, tooltip};
 use iced::{Alignment, Element, Length, Padding};
 use termroost_core::{AgentKind, Axis, PaneId, Tab};
 
@@ -27,6 +27,8 @@ const CONTROL_SPACING: f32 = 2.0;
 const COMPACT_CONTROLS_WIDTH: f32 = 4.0 * ICON_BUTTON_WIDTH + 3.0 * CONTROL_SPACING;
 /// Space between a terminal's title and its buttons.
 const TITLE_GAP: f32 = 8.0;
+/// Space between a session's folder and the button that copies it.
+const PLACE_SPACING: f32 = 2.0;
 /// Height of the bar over the terminals.
 const HEADER_HEIGHT: f32 = 40.0;
 
@@ -91,17 +93,17 @@ impl App {
         }
         let dir = s.tab_working_dir(tab);
         let machine = self.core.tab_machine(tab.id);
-        let mut place = row![
-            muted_text(place_label(&machine, &dir, 70)).wrapping(text::Wrapping::None),
-            icon_button(Icon::Copy, Message::CopyText(place_path(&machine, &dir)), "Copy path"),
-        ]
-        .spacing(2)
-        .align_y(Alignment::Center);
         if let Some(badge) = self.gone_badge(tab) {
-            place = place.push(badge);
+            header = header.push(badge);
         }
-        header = header.push(place);
-        header = header.push(space::horizontal());
+        // The folder takes the room the rest leaves, and is cut to it.
+        let (label, full) = (place_label(&machine, &dir), place_path(&machine, &dir));
+        let place = responsive(move |room| {
+            let label = muted_text(label(room.width - PLACE_SPACING - ICON_BUTTON_WIDTH));
+            let copy = icon_button(Icon::Copy, Message::CopyText(full.clone()), "Copy path");
+            row![label.wrapping(text::Wrapping::None), copy].spacing(PLACE_SPACING).align_y(Alignment::Center).into()
+        });
+        header = header.push(place.height(ICON_BUTTON_WIDTH));
         // Always something here, so what follows keeps its place in the row
         // as the meter comes and goes.
         header = header.push(self.view_meter(&machine).unwrap_or_else(|| space::horizontal().width(0).into()));

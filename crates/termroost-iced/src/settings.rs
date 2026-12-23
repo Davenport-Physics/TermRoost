@@ -1165,8 +1165,8 @@ fn microphone_choices(found: Option<&Microphones>, set: Option<&Microphone>) -> 
         return (choices, at + 1);
     }
     let label = match found {
-        Some(_) => format!("{}{GONE}", middle_cut(&set.name, MICROPHONE_CHARS - GONE.len())),
-        None => middle_cut(&set.name, MICROPHONE_CHARS),
+        Some(_) => format!("{}{GONE}", ui::middle_cut(&set.name, MICROPHONE_CHARS - GONE.len())),
+        None => ui::middle_cut(&set.name, MICROPHONE_CHARS),
     };
     choices.push(MicrophoneChoice { microphone: Some(set.clone()), label });
     let last = choices.len() - 1;
@@ -1182,10 +1182,10 @@ fn microphone_labels(mics: &[Microphone]) -> Vec<String> {
         .enumerate()
         .map(|(at, mic)| {
             if named_alike(mic, mics) == 1 {
-                return middle_cut(&mic.name, MICROPHONE_CHARS);
+                return ui::middle_cut(&mic.name, MICROPHONE_CHARS);
             }
             let number = format!(" ({})", named_alike(mic, &mics[..=at]));
-            format!("{}{number}", middle_cut(&mic.name, MICROPHONE_CHARS - number.len()))
+            format!("{}{number}", ui::middle_cut(&mic.name, MICROPHONE_CHARS - number.len()))
         })
         .collect()
 }
@@ -1195,21 +1195,10 @@ const MICROPHONE_WIDTH: f32 = 360.0;
 /// The longest microphone name the dropdown shows whole: a dropdown breaks a
 /// label it has no room for into lines, which run out of it, and cuts off
 /// the items of its list. Names of this many characters fit
-/// [`MICROPHONE_WIDTH`], unless most of their letters are wide ones.
+/// [`MICROPHONE_WIDTH`], unless most of their letters are wide ones. Longer
+/// ones lose their middle: Windows says what a microphone is at the start
+/// ("Headset Microphone (…)") and whose at the end, ALSA the other way around.
 const MICROPHONE_CHARS: usize = 46;
-
-/// `name` in at most `max` characters, with "…" for what is left out of its
-/// middle: Windows says what a microphone is at the start ("Headset
-/// Microphone (…)") and whose at the end, ALSA the other way around.
-fn middle_cut(name: &str, max: usize) -> String {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= max {
-        return name.to_owned();
-    }
-    let kept = max.saturating_sub(1);
-    let (head, tail) = (kept.div_ceil(2), kept / 2);
-    chars[..head].iter().chain(['…'].iter()).chain(&chars[chars.len() - tail..]).collect()
-}
 
 /// A choice of the theme code is colored in: one, or (`None`) the one for
 /// the interface's tone.
@@ -1579,8 +1568,8 @@ mod tests {
         assert_eq!(choices[set].label, "Headset Microph… Pro Wireless) (not connected)");
         assert_eq!(choices[set].label.chars().count(), MICROPHONE_CHARS);
 
-        assert_eq!(middle_cut("Microphone (Yeti)", MICROPHONE_CHARS), "Microphone (Yeti)");
-        assert_eq!(middle_cut("naïve café", 6), "naï…fé");
+        assert_eq!(ui::middle_cut("Microphone (Yeti)", MICROPHONE_CHARS), "Microphone (Yeti)");
+        assert_eq!(ui::middle_cut("naïve café", 6), "naï…fé");
     }
 }
 

@@ -67,7 +67,7 @@ use crate::keymap::Action;
 use crate::reveal;
 use crate::search::SearchMsg;
 use crate::side_panel::SideTab;
-use crate::sidebar::{muted_text, place_label, standing_mark};
+use crate::sidebar::{muted_text, place_line, standing_mark};
 use crate::standing::uncommitted_label;
 use crate::theme::{self, SEMIBOLD, Tone};
 use crate::ui::{self, icon_button, tip};
@@ -1053,9 +1053,7 @@ impl App {
         });
         let lines = file_tree(lines, root.clone(), |from, into| Message::Files(FilesMsg::Move { from, into }))
             .on_drop(|file, into| Message::Files(FilesMsg::Dropped { file, into }));
-        let label = place_label(&machine, &root, 40);
-        let path = mouse_area(muted_text(label).wrapping(text::Wrapping::None).width(Length::Fill))
-            .on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
+        let path = mouse_area(place_line(&machine, &root)).on_right_press(Message::Files(FilesMsg::Menu(root.clone())));
         // The folder's own menu, under its name.
         let menu = matches!(&self.files.menu, Some(Menu::Entry(p)) if *p == root)
             .then(|| file_menu(root.clone(), true, false, false, remote));

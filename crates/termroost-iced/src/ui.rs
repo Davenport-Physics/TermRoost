@@ -182,3 +182,15 @@ pub fn segmented<'a>(choices: impl IntoIterator<Item = (String, bool, Message)>)
     });
     container(row(buttons).spacing(2)).padding(2).style(theme::segment_tray).into()
 }
+
+/// `name` in at most `max` characters, with "…" for what is left out of its
+/// middle.
+pub fn middle_cut(name: &str, max: usize) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= max {
+        return name.to_owned();
+    }
+    let kept = max.saturating_sub(1);
+    let (head, tail) = (kept.div_ceil(2), kept / 2);
+    chars[..head].iter().chain(['…'].iter()).chain(&chars[chars.len() - tail..]).collect()
+}

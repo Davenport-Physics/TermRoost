@@ -2,12 +2,16 @@
 //! search box filters the projects. Over the projects are the recent ones
 //! (see `recent`).
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 
+use iced::advanced::text::{Paragraph as _, Renderer};
+use iced::alignment::Vertical;
 use iced::widget::{
     Column, MouseArea, button, column, container, hover, mouse_area, responsive, row, space, stack, text, tooltip,
 };
-use iced::{Alignment, Element, Length, Padding};
+use iced::{Alignment, Element, Length, Padding, Size};
 use termroost_core::git::{self, Head};
 use termroost_core::{AgentKind, Machine, PaneId, Project, ProjectGroup, RemoteStatus, Tab, TabId};
 
@@ -85,23 +89,60 @@ pub fn display_dir(path: &std::path::Path) -> String {
     path.display().to_string()
 }
 
-/// Like [`display_dir`], but keeps only the trailing components that fit in `max` characters.
+/// Like [`display_dir`], in at most `max` characters (see [`shorten`]).
 pub fn short_dir(path: &std::path::Path, max: usize) -> String {
-    shorten(display_dir(path), max)
+    shorten(None, &display_dir(path), |s| s.chars().count() <= max)
 }
 
-/// A folder of a computer as it is shown: as [`short_dir`] on this one; on a
+/// A folder of a computer as [`muted_text`] shows it in a given width: on a
 /// remote host after its name, scp style (`droplet:~/app`), with `~` for the
 /// home folder there once it is known.
-pub fn place_label(machine: &Machine, path: &Path, max: usize) -> String {
-    let Machine::Remote(host) = machine else { return short_dir(path, max) };
-    let shown = match host.home().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
+pub fn place_label(machine: &Machine, path: &Path) -> impl Fn(f32) -> String + 'static {
+    let (host, dir) = (machine.host().map(str::to_owned), shown_dir(machine, path));
+    move |width| shorten(host.as_deref(), &dir, |s| muted_width(s) <= width)
+}
+
+/// [`place_label`] on a line of its own.
+pub fn place_line<'a>(machine: &Machine, path: &Path) -> Element<'a, Message> {
+    let label = place_label(machine, path);
+    responsive(move |room| muted_text(label(room.width)).wrapping(text::Wrapping::None).into())
+        .height(text::LineHeight::default().to_absolute(MUTED_SIZE.into()))
+        .into()
+}
+
+/// `path` with `~` for the home folder of the computer it is on.
+fn shown_dir(machine: &Machine, path: &Path) -> String {
+    let Machine::Remote(host) = machine else { return display_dir(path) };
+    match host.home().and_then(|home| path.strip_prefix(home).ok().map(Path::to_path_buf)) {
         Some(rest) if rest.as_os_str().is_empty() => "~".to_owned(),
         Some(rest) => format!("~/{}", rest.display()),
         None => path.display().to_string(),
+    }
+}
+
+/// How wide `s` is as [`muted_text`]: its characters' widths, each measured
+/// once, as this is asked for every line each time the window is laid out.
+fn muted_width(s: &str) -> f32 {
+    thread_local! {
+        static WIDTHS: RefCell<HashMap<char, f32>> = RefCell::default();
+    }
+    let measure = |s: &str| {
+        let paragraph = <iced::Renderer as Renderer>::Paragraph::with_text(iced::advanced::Text {
+            content: s,
+            bounds: Size::INFINITE,
+            size: MUTED_SIZE.into(),
+            line_height: text::LineHeight::default(),
+            font: theme::UI,
+            align_x: text::Alignment::Left,
+            align_y: Vertical::Top,
+            shaping: text::Shaping::default(),
+            wrapping: text::Wrapping::None,
+        });
+        paragraph.min_width()
     };
-    let name = host.name();
-    format!("{name}:{}", shorten(shown, max.saturating_sub(name.chars().count() + 1).max(8)))
+    // Between two others: a space alone has no width.
+    let of = |c: char| measure(&format!("|{c}|")) - measure("||");
+    WIDTHS.with_borrow_mut(|widths| s.chars().map(|c| *widths.entry(c).or_insert_with(|| of(c))).sum())
 }
 
 /// `path` with the host in front for a remote one (`droplet:/srv/app`), as
@@ -113,21 +154,36 @@ pub fn place_path(machine: &Machine, path: &Path) -> String {
     }
 }
 
-/// Keeps only the trailing parts of the path `full` that fit in `max` characters.
-fn shorten(full: String, max: usize) -> String {
-    if full.chars().count() <= max {
+/// The folder `path`, after its `host` if it is on another, as much of it as
+/// `fits`. The first folders go first, then the user at the host, then the
+/// middle of the last folder's name, then of the host's.
+fn shorten(host: Option<&str>, path: &str, fits: impl Fn(&str) -> bool) -> String {
+    /// What is left at least of a name that loses its middle.
+    const LEAST: usize = 8;
+    let at = |host: Option<&str>, path: &str| host.map_or_else(|| path.to_owned(), |host| format!("{host}:{path}"));
+    let full = at(host, path);
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
+    if fits(&full) {
         return full;
     }
-    let parts: Vec<&str> = full.split(['/', '\\']).filter(|p| !p.is_empty()).collect();
-    let mut out = String::new();
-    for part in parts.iter().rev() {
-        let candidate = if out.is_empty() { part.to_string() } else { format!("{part}/{out}") };
-        if candidate.chars().count() + 2 > max && !out.is_empty() {
-            break;
+    let last = parts.last().copied().unwrap_or(path);
+    // `~` and `/` have nothing before them to leave out.
+    let before = if last == path { "" } else { "…/" };
+    let ends = (1..parts.len()).map(|from| at(host, &format!("…/{}", parts[from..].join("/"))));
+    let address = host.map(|h| h.rsplit_once('@').map_or(h, |(_, address)| address));
+    let lengths = |name: &str| (LEAST..=name.chars().count().max(LEAST)).rev();
+    let cut_folder = |max| format!("{before}{}", ui::middle_cut(last, max));
+    let folder_cut = lengths(last).map(|max| at(address, &cut_folder(max)));
+    let host_cut = lengths(address.unwrap_or_default())
+        .map(|max| at(address.map(|a| ui::middle_cut(a, max)).as_deref(), &cut_folder(LEAST)));
+    let mut shortest = full;
+    for shorter in ends.chain(folder_cut).chain(host_cut) {
+        if fits(&shorter) {
+            return shorter;
         }
-        out = candidate;
+        shortest = shorter;
     }
-    format!("…/{out}")
+    shortest
 }
 
 /// Whether a project matches the projects search: each word of `query` is in
@@ -522,9 +578,7 @@ impl App {
                 .extend(self.marks_of(&[p]))
                 .spacing(4)
                 .align_y(Alignment::Center),
-            // Cut at the item's edge, where the copy button covers its end:
-            // a long folder name would otherwise run on past the button.
-            container(muted_text(place_label(&machine, &p.working_dir, 24)).wrapping(text::Wrapping::None)).clip(true),
+            place_line(&machine, &p.working_dir),
         ]
         .spacing(1);
         let label = match self.connection_note(p) {
@@ -562,8 +616,7 @@ impl App {
         let mut header = row![
             column![
                 text(&project.name).size(15).font(SEMIBOLD),
-                muted_text(place_label(&self.core.project_machine(project.id), &project.working_dir, 26))
-                    .wrapping(text::Wrapping::None)
+                place_line(&self.core.project_machine(project.id), &project.working_dir),
             ]
             .spacing(1)
             .width(Length::Fill),
@@ -718,10 +771,65 @@ impl App {
 mod tests {
     use std::path::PathBuf;
 
+    use termroost_core::Command;
+
     use super::*;
+    use crate::connections::tests::{app_in, shot};
 
     fn dir(parts: &[&str]) -> PathBuf {
         parts.iter().collect()
+    }
+
+    #[test]
+    fn long_names_and_folders_stay_in_their_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        let local = dir.path().join("a-folder-with-quite-a-long-name-of-its-own");
+        std::fs::create_dir(&local).unwrap();
+        let mut create = |name: &str, working_dir: PathBuf, host: Option<&str>| {
+            let host = host.map(str::to_owned);
+            app.dispatch(Command::CreateProject { name: name.into(), working_dir, shell: None, host }).unwrap();
+        };
+        create("a_local_project_with_a_long_name", local, None);
+        create(
+            "warehousescannermobile-mac",
+            "/Users/someonehere/Software/warehousescannermobile".into(),
+            Some("someonehere@10.0.0.20"),
+        );
+        let _ = app.update(Message::ShowPanel(crate::side_panel::SideTab::Files));
+        for (i, name) in ["columns-local", "columns-remote"].into_iter().enumerate() {
+            let project = app.core.state().projects[i].id;
+            let _ = app.update(Message::SelectProject(project));
+            shot(&app, name);
+        }
+    }
+
+    #[test]
+    fn a_folder_is_shortened_to_what_fits() {
+        let host = Some("someonehere@10.0.0.20");
+        let path = "~/Software/warehousescannermobile";
+        let to = |host, path, max| shorten(host, path, |s| s.chars().count() <= max);
+        assert_eq!(to(host, path, 60), "someonehere@10.0.0.20:~/Software/warehousescannermobile");
+        // The first folders go, then the user, then what's in the middle.
+        assert_eq!(to(host, path, 50), "someonehere@10.0.0.20:…/warehousescannermobile");
+        assert_eq!(to(host, path, 40), "10.0.0.20:…/warehousescannermobile");
+        assert_eq!(to(host, path, 26), "10.0.0.20:…/warehou…mobile");
+        assert_eq!(to(None, path, 24), "…/warehousescannermobile");
+        assert_eq!(to(None, path, 14), "…/wareho…obile");
+        assert_eq!(to(None, r"D:\projects\TermRoost\crates", 20), "…/TermRoost/crates");
+        let long = Some("me@ec2-203-0-113-7.compute-1.example.com");
+        assert_eq!(to(long, "/srv/app", 26), "ec2-203-0-…ample.com:…/app");
+        // There is always something left to show.
+        assert_eq!(to(None, "/", 0), "/");
+        assert_eq!(to(None, "~", 0), "~");
+        assert_eq!(to(host, "~", 12), "10.0.0.20:~");
+        assert_eq!(to(host, "/", 12), "10.0.0.20:/");
+        for max in 0..70 {
+            for (host, path) in [(host, path), (None, path), (long, "/srv/app"), (None, "/srv")] {
+                let label = to(host, path, max);
+                assert!(label.chars().count() <= max.max(19), "{max}: {label}");
+            }
+        }
     }
 
     #[test]

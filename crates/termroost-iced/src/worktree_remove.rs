@@ -966,7 +966,7 @@ pub(crate) fn program_list<'a>(names: impl Iterator<Item = &'a str>) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1115,7 +1115,7 @@ mod tests {
     /// An app whose project is a repository with a worktree beside it on
     /// the branch `feature`, with a session there, its git read. `None`
     /// without git.
-    fn app_with_worktree(dir: &Path) -> Option<(App, TabId, PathBuf)> {
+    pub(crate) fn app_with_worktree(dir: &Path) -> Option<(App, TabId, PathBuf)> {
         use termroost_core::{Command, Config, Core, Outcome};
 
         let root = dir.join("app");

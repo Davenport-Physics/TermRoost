@@ -716,10 +716,10 @@ impl App {
         ];
         // In a repository, the Worktrees dialog too: a new worktree gets a
         // session of its own.
-        if self.in_repo() {
+        if let Some(tab) = self.active_tab_id().filter(|_| self.in_repo()) {
             header = header.push(icon_button(
                 Icon::Branch,
-                Message::Worktree(WorktreeMsg::Open),
+                Message::Worktree(WorktreeMsg::Open(tab)),
                 "New worktree\nIn a session of its own, or open an existing one",
             ));
         }

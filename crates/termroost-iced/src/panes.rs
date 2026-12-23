@@ -114,7 +114,7 @@ impl App {
                 tooltip::Position::Bottom,
             ));
             header = header.push(tip(
-                ui::small("Worktrees", theme::button_tonal).on_press(Message::Worktree(WorktreeMsg::Open)),
+                ui::small("Worktrees", theme::button_tonal).on_press(Message::Worktree(WorktreeMsg::Open(tab.id))),
                 "Switch this session to another git worktree, or make a new one",
                 tooltip::Position::Bottom,
             ));

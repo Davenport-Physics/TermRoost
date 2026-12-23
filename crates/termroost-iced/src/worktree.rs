@@ -47,8 +47,8 @@ pub struct WorktreeForm {
 
 #[derive(Clone, Debug)]
 pub enum WorktreeMsg {
-    /// Open the dialog for the visible session.
-    Open,
+    /// Open the dialog for this session, on screen or not.
+    Open(TabId),
     Loaded(TabId, Result<Branches, String>),
     /// Move the session to this existing worktree.
     Switch(PathBuf),
@@ -241,7 +241,7 @@ fn worktree_row<'a>(
 impl App {
     pub(crate) fn update_worktree(&mut self, m: WorktreeMsg) -> Task<Message> {
         match m {
-            WorktreeMsg::Open => return self.open_worktree_dialog(),
+            WorktreeMsg::Open(tab) => return self.open_worktree_dialog(tab),
             WorktreeMsg::Loaded(tab, result) => {
                 let Some(f) = self.worktrees_of_tab(tab) else { return Task::none() };
                 let common_dir = f.repo.common_dir.clone();
@@ -372,9 +372,9 @@ impl App {
         }
     }
 
-    fn open_worktree_dialog(&mut self) -> Task<Message> {
+    fn open_worktree_dialog(&mut self, tab: TabId) -> Task<Message> {
         let s = self.core.state();
-        let Some(tab) = s.active_tab() else { return Task::none() };
+        let Some(tab) = s.tab(tab) else { return Task::none() };
         let from = s.tab_working_dir(tab);
         // A remote host's as its last read saw it: asking it here would hold up the window.
         let status =
@@ -473,18 +473,21 @@ impl App {
     /// stayed behind.
     fn move_session(&mut self, tab: TabId, dir: PathBuf) -> Task<Message> {
         self.dialog = None;
+        // Said over the session on screen, which may be another.
+        let other = self.core.state().tab(tab).filter(|t| self.active_tab_id() != Some(t.id));
+        let moved = other.map_or_else(|| "Moved".to_owned(), |t| format!("Moved “{}”", t.title));
         if let Some(Outcome::Relocated { left_running }) =
             self.dispatch(Command::RelocateTab { tab, working_dir: dir.clone() })
         {
             self.notice = match left_running {
                 0 => None,
                 1 => Some(format!(
-                    "Moved to {}. One terminal is still running a program, so it stays in the old directory; restart \
+                    "{moved} to {}. One terminal is still running a program, so it stays in the old directory; restart \
                      it to move it.",
                     display_dir(&dir)
                 )),
                 n => Some(format!(
-                    "Moved to {}. {n} terminals are still running programs, so they stay in the old directory; \
+                    "{moved} to {}. {n} terminals are still running programs, so they stay in the old directory; \
                      restart them to move them.",
                     display_dir(&dir)
                 )),
@@ -631,5 +634,105 @@ impl App {
             .button(ui::primary(confirm).on_press_maybe(f.can_submit().then(|| msg(WorktreeMsg::Submit))));
         parts.closable = !f.creating;
         parts
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::connections::tests::app_in;
+    use crate::worktree_remove::tests::app_with_worktree;
+
+    fn form(app: &App) -> &WorktreeForm {
+        match &app.dialog {
+            Some(Dialog::Worktree(f)) => f,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Opens the dialog for `tab`, with the repository read as the thread
+    /// would.
+    fn open(app: &mut App, tab: TabId) {
+        let _ = app.update(msg(WorktreeMsg::Open(tab)));
+        let branches = form(app).repo.branches();
+        let _ = app.update(msg(WorktreeMsg::Loaded(tab, branches)));
+        assert!(matches!(form(app).branches, Some(Ok(_))));
+    }
+
+    #[test]
+    fn the_dialog_is_for_the_session_it_was_opened_from() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, feature, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        let root = dir.path().join("app");
+        let main = app.core.state().tabs.iter().find(|t| t.id != feature).unwrap().id;
+        let folder = |app: &App, tab: TabId| {
+            let s = app.core.state();
+            s.tab_working_dir(s.tab(tab).unwrap())
+        };
+        assert_eq!(app.active_tab_id(), Some(feature));
+
+        open(&mut app, main);
+        let f = form(&app);
+        assert_eq!((f.tab, &f.from, &f.repo.worktree), (main, &root, &root));
+        assert_eq!(f.head, Some(Head::Branch("main".into())), "a new branch starts there");
+        assert_eq!(app.active_tab_id(), Some(feature), "not on screen for it");
+
+        // A new session in another worktree goes at the end, and is shown.
+        let _ = app.update(msg(WorktreeMsg::NewSession(worktree.clone())));
+        assert!(app.dialog.is_none());
+        let new = app.core.state().tabs.last().unwrap().id;
+        assert_eq!((app.active_tab_id(), folder(&app, new)), (Some(new), worktree.clone()));
+
+        // One git has made is for it too, whatever is on screen by then.
+        open(&mut app, main);
+        let _ = app.update(Message::SelectTab(feature));
+        let made = |tab| {
+            let (branch, path, plan) = ("more".to_owned(), dir.path().join("app-more"), Plan::NewBranch);
+            msg(WorktreeMsg::Created { tab, branch, path, plan, base: None, result: Ok(()) })
+        };
+        let _ = app.update(made(feature));
+        assert_eq!(form(&app).tab, main, "not what was asked for from another session");
+        let _ = app.update(msg(WorktreeMsg::MoveSession(true)));
+        std::fs::create_dir(dir.path().join("app-more")).unwrap();
+        let _ = app.update(made(main));
+        assert!(app.dialog.is_none());
+        assert_eq!(folder(&app, main), dir.path().join("app-more"));
+        assert_eq!((app.active_tab_id(), folder(&app, feature)), (Some(feature), worktree.clone()));
+
+        // Moved to one that is there, the other stays on screen as well.
+        let _ = app.dispatch(Command::RelocateTab { tab: main, working_dir: root });
+        open(&mut app, main);
+        let _ = app.update(msg(WorktreeMsg::Switch(worktree.clone())));
+        assert!(app.dialog.is_none());
+        assert_eq!((app.active_tab_id(), folder(&app, main)), (Some(feature), worktree));
+    }
+
+    #[test]
+    fn a_remote_session_not_on_screen_has_the_dialog_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        let (working_dir, host) = (PathBuf::from("/srv/app"), Some("droplet".to_owned()));
+        let new = Command::CreateProject { name: "app".into(), working_dir, shell: None, host };
+        let Some(Outcome::Project(project)) = app.dispatch(new) else { panic!("no project") };
+        let first = app.active_tab_id().unwrap();
+        let elsewhere = Some("/srv/notes".into());
+        app.dispatch(Command::CreateTab { project, title: None, working_dir: elsewhere }).unwrap();
+        assert_ne!(app.active_tab_id(), Some(first));
+
+        // As its host said last: only that session is in a repository.
+        let repo = Repo {
+            machine: app.core.tab_machine(first),
+            worktree: "/srv/app".into(),
+            git_dir: "/srv/app/.git".into(),
+            common_dir: "/srv/app/.git".into(),
+        };
+        let place = app.tab_place(app.core.state().tab(first).unwrap());
+        app.git.insert(place, Some(git::Status { repo: repo.clone(), head: Some(Head::Branch("main".into())) }));
+        let _ = app.update(msg(WorktreeMsg::Open(first)));
+        let f = form(&app);
+        assert_eq!((f.tab, &f.repo, f.from.to_str()), (first, &repo, Some("/srv/app")));
+        assert!(app.error.is_none());
     }
 }

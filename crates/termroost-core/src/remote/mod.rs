@@ -15,6 +15,7 @@
 
 pub(crate) mod bootstrap;
 pub(crate) mod client;
+pub mod helpers;
 pub(crate) mod server;
 pub(crate) mod wire;
 

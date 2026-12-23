@@ -89,6 +89,8 @@ struct Server {
 /// `helper` starts a terminal's helper (this program, as `host`). Returns
 /// the process exit code.
 pub fn serve(helper: HostCommand) -> i32 {
+    // Kept in this program, where the computer that copies it looks for it.
+    std::hint::black_box(&wire::SPEAKS);
     let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_else(std::env::temp_dir);
     {
         let mut out = io::stdout();

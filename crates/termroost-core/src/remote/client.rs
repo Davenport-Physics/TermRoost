@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use super::bootstrap::{self, Launch};
+use super::bootstrap::{self, Launch, NotStarted};
 use super::wire::{self, ClientHello, OpenTerminal, Opened, Request, ServerHello};
 use crate::command::Event;
 use crate::host::HostCommand;
@@ -55,6 +55,13 @@ pub enum RemoteStatus {
     Lost,
     /// Connecting failed, for this reason.
     Failed(String),
+    /// The host was reached, but there is no helper here to copy there: none
+    /// for its system and processor (`Linux x86_64`). `why` says so in words.
+    /// One may be built (see [`super::helpers::can_build`]).
+    NoHelper {
+        system: String,
+        why: String,
+    },
 }
 
 /// What all hosts share.
@@ -87,7 +94,7 @@ impl Remotes {
                 RemoteHost(Arc::new(Inner {
                     name: name.to_owned(),
                     shared: self.shared.clone(),
-                    state: Mutex::new(State::Down { error: None, lost: false, since: Instant::now() }),
+                    state: Mutex::new(State::Down { failed: None, lost: false, since: Instant::now() }),
                     changed: Condvar::new(),
                     said: Mutex::new(None),
                     may_ask: AtomicBool::new(true),
@@ -131,7 +138,7 @@ struct Inner {
 enum State {
     Down {
         /// Why the last attempt failed.
-        error: Option<String>,
+        failed: Option<NotStarted>,
         /// It was connected and the connection broke.
         lost: bool,
         since: Instant,
@@ -163,7 +170,7 @@ impl RemoteHost {
 
     pub fn status(&self) -> RemoteStatus {
         match &*self.0.state.lock().unwrap() {
-            State::Down { error: Some(e), .. } => RemoteStatus::Failed(e.clone()),
+            State::Down { failed: Some(failed), .. } => failed.status(),
             State::Down { lost: true, .. } => RemoteStatus::Lost,
             State::Down { .. } => RemoteStatus::Idle,
             State::Connecting => RemoteStatus::Connecting,
@@ -217,7 +224,7 @@ impl RemoteHost {
                 State::Up(c) if c.alive() => return Ok(c.clone()),
                 State::Up(_) => {
                     // Broken, and its reading thread hasn't said so yet.
-                    *state = State::Down { error: None, lost: true, since: Instant::now() };
+                    *state = State::Down { failed: None, lost: true, since: Instant::now() };
                     self.announce(RemoteStatus::Lost);
                 }
                 State::Connecting | State::Copying => {
@@ -228,8 +235,10 @@ impl RemoteHost {
                     waited = true;
                     state = self.0.changed.wait_timeout(state, left).unwrap().0;
                 }
-                State::Down { error: Some(e), since, .. } if waited || (!retry && since.elapsed() < RETRY_AFTER) => {
-                    return Err(e.clone());
+                State::Down { failed: Some(failed), since, .. }
+                    if waited || (!retry && since.elapsed() < RETRY_AFTER) =>
+                {
+                    return Err(failed.to_string());
                 }
                 State::Down { .. } => break,
             }
@@ -241,24 +250,20 @@ impl RemoteHost {
         let ask = crate::askpass::enabled() && self.0.may_ask.swap(false, Ordering::AcqRel);
         let result = self.dial(ask);
         let mut state = self.0.state.lock().unwrap();
-        let out = match result {
+        *state = match &result {
             Ok(conn) => {
                 self.0.may_ask.store(true, Ordering::Release);
-                *state = State::Up(conn.clone());
-                Ok(conn)
+                State::Up(conn.clone())
             }
-            Err(e) => {
-                *state = State::Down { error: Some(e.clone()), lost: false, since: Instant::now() };
-                Err(e)
-            }
+            Err(failed) => State::Down { failed: Some(failed.clone()), lost: false, since: Instant::now() },
         };
         drop(state);
         self.0.changed.notify_all();
-        match &out {
-            Ok(_) => self.announce(RemoteStatus::Connected),
-            Err(e) => self.announce(RemoteStatus::Failed(e.clone())),
-        }
-        out
+        self.announce(match &result {
+            Ok(_) => RemoteStatus::Connected,
+            Err(failed) => failed.status(),
+        });
+        result.map_err(|failed| failed.to_string())
     }
 
     /// Lets SSH ask the user what it needs at the next attempt to connect,
@@ -277,7 +282,7 @@ impl RemoteHost {
     fn lost(&self, conn: &Arc<Conn>) {
         let mut state = self.0.state.lock().unwrap();
         if matches!(&*state, State::Up(c) if Arc::ptr_eq(c, conn)) {
-            *state = State::Down { error: None, lost: true, since: Instant::now() };
+            *state = State::Down { failed: None, lost: true, since: Instant::now() };
             drop(state);
             self.0.changed.notify_all();
             self.announce(RemoteStatus::Lost);
@@ -309,7 +314,7 @@ impl RemoteHost {
                     let left = deadline.saturating_duration_since(Instant::now());
                     state = self.0.changed.wait_timeout(state, left).unwrap().0;
                 }
-                State::Down { error: Some(e), .. } => return Err(e.clone()),
+                State::Down { failed: Some(failed), .. } => return Err(failed.to_string()),
                 _ => return Err(format!("not connected to {}", self.0.name)),
             }
         }
@@ -331,7 +336,7 @@ impl RemoteHost {
 
     /// Starts the connection: SSH (copying the helper over first if it
     /// isn't there), the hello, and the thread that reads what comes.
-    fn dial(&self, ask: bool) -> Result<Arc<Conn>, String> {
+    fn dial(&self, ask: bool) -> Result<Arc<Conn>, NotStarted> {
         let name = &self.0.name;
         let shared = &self.0.shared;
         let launched = match &shared.transport {
@@ -354,7 +359,7 @@ impl RemoteHost {
             }
             Ok(_) | Err(_) => {
                 bootstrap::end_child(&child);
-                return Err(bootstrap::explain(name, &stderr.lines(), "the helper there stopped"));
+                return Err(bootstrap::explain(name, &stderr.lines(), "the helper there stopped").into());
             }
         };
         watchdog.finish();
@@ -365,7 +370,8 @@ impl RemoteHost {
             return Err(format!(
                 "{name} has a different version of Terminal Rooster's helper, which can't be used. Update the \
                  terminalrooster-remote on its PATH, or remove the one in ~/.terminalrooster/bin there."
-            ));
+            )
+            .into());
         }
         let conn = Arc::new(Conn {
             host: name.clone(),

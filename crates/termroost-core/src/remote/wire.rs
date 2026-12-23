@@ -26,8 +26,42 @@ pub(crate) const MAX_RESPONSE: usize = 48 << 20;
 
 /// Changes whenever a message changes. Both ends are the same build (the
 /// remote helper is copied from this one), so this only guards against an
-/// old helper found on the host.
+/// old helper found on the host, or left here by an earlier build (see
+/// [`SPEAKS`]).
 pub(crate) const VERSION: u32 = 8;
+
+/// Says in the helper's file which [`VERSION`] it speaks, so that one built
+/// from other sources than this program is known without running it (it may
+/// be for another system): [`SPEAKS_START`], the version in five digits, `;`.
+pub(crate) static SPEAKS: [u8; 29] = speaks(VERSION);
+const SPEAKS_START: &[u8] = b"TERMINALROOSTER-SPEAKS-";
+
+const fn speaks(version: u32) -> [u8; 29] {
+    let mut mark = *b"TERMINALROOSTER-SPEAKS-?????;";
+    let (mut at, mut left) = (SPEAKS_START.len() + 5, version);
+    while at > SPEAKS_START.len() {
+        at -= 1;
+        mark[at] = b'0' + (left % 10) as u8;
+        left /= 10;
+    }
+    mark
+}
+
+/// Whether the helper with these contents speaks [`VERSION`].
+pub(crate) fn speaks_this(program: &[u8]) -> bool {
+    // By its rarest byte first: a program is some megabytes long, and a
+    // debug build looks at each.
+    let (at, rare) = (SPEAKS.len() - 1, SPEAKS[SPEAKS.len() - 1]);
+    let mut from = at;
+    while let Some(found) = program.get(from..).and_then(|rest| rest.iter().position(|b| *b == rare)) {
+        let end = from + found;
+        if program[end - at..=end] == SPEAKS {
+            return true;
+        }
+        from = end + 1;
+    }
+    false
+}
 
 /// The line the remote helper prints before its first frame. What a login
 /// script prints before it is skipped.
@@ -491,6 +525,17 @@ mod tests {
         let json = serde_json::to_string(&Bytes(b"hi\0".to_vec())).unwrap();
         assert_eq!(json, "\"aGkA\"");
         assert_eq!(serde_json::from_str::<Bytes>(&json).unwrap().0, b"hi\0");
+    }
+
+    #[test]
+    fn a_program_says_which_version_it_speaks() {
+        let mark = String::from_utf8(speaks(12).to_vec()).unwrap();
+        assert_eq!(mark, "TERMINALROOSTER-SPEAKS-00012;");
+        let program = |mark: &[u8]| [b"\x7fELF;;".as_slice(), mark, b"; more;"].concat();
+        assert!(speaks_this(&program(&SPEAKS)));
+        assert!(speaks_this(&SPEAKS), "nothing around it");
+        assert!(!speaks_this(&program(&speaks(VERSION - 1))));
+        assert!(!speaks_this(&program(SPEAKS_START)) && !speaks_this(b";") && !speaks_this(b""));
     }
 
     #[test]

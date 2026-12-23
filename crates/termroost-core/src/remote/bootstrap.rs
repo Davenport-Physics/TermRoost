@@ -5,7 +5,7 @@
 //! its version and contents, so each build gets a copy of its own (the few
 //! used last are kept: computers on different versions don't copy theirs
 //! over each other's every time). It is copied from this computer: a static
-//! build for Linux when there is one (see [`local_binaries`]), else the
+//! build for Linux when there is one (see [`find_binaries`]), else the
 //! `terminalrooster-remote` program next to this one, else this program
 //! itself, which can be the helper too. A host gets the one built for its
 //! system and processor.
@@ -21,11 +21,11 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use super::client::StderrTail;
-use super::wire;
+use super::client::{RemoteStatus, StderrTail};
+use super::{helpers, wire};
 use crate::host::HostCommand;
 
 /// The program `ssh`, unless this names another (for tests, or an `ssh`
@@ -55,6 +55,39 @@ pub(crate) struct Launch {
     pub stdin: ChildStdin,
     pub stderr: StderrTail,
     pub watchdog: Watchdog,
+}
+
+/// Why there is no connection to a host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NotStarted {
+    Failed(String),
+    /// See [`RemoteStatus::NoHelper`].
+    NoHelper {
+        system: String,
+        why: String,
+    },
+}
+
+impl NotStarted {
+    pub fn status(&self) -> RemoteStatus {
+        match self.clone() {
+            NotStarted::Failed(why) => RemoteStatus::Failed(why),
+            NotStarted::NoHelper { system, why } => RemoteStatus::NoHelper { system, why },
+        }
+    }
+}
+
+impl From<String> for NotStarted {
+    fn from(why: String) -> NotStarted {
+        NotStarted::Failed(why)
+    }
+}
+
+impl std::fmt::Display for NotStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (NotStarted::Failed(why) | NotStarted::NoHelper { why, .. }) = self;
+        f.write_str(why)
+    }
 }
 
 /// What came of reading a launch's output.
@@ -218,7 +251,12 @@ pub(crate) fn launch_command(cmd: &HostCommand, host: &str) -> Result<Launch, St
 /// what it needs to log in (see [`crate::askpass`]), where questions are
 /// shown; otherwise it fails rather than ask. `windows`: whether the host
 /// runs Windows, when it said so before.
-pub(crate) fn launch(host: &str, ask: bool, windows: Option<bool>, copying: impl FnOnce()) -> Result<Launch, String> {
+pub(crate) fn launch(
+    host: &str,
+    ask: bool,
+    windows: Option<bool>,
+    copying: impl FnOnce(),
+) -> Result<Launch, NotStarted> {
     check_host(host)?;
     let ask = ask && crate::askpass::enabled();
     let timeout = if ask { ASKING_TIMEOUT } else { LAUNCH_TIMEOUT };
@@ -235,7 +273,7 @@ pub(crate) fn launch(host: &str, ask: bool, windows: Option<bool>, copying: impl
         Attempt::Serving(launch) => return Ok(launch),
         Attempt::Refused { error, by_its_shell: true, .. } => error,
         // SSH itself failed, as it would again.
-        Attempt::Refused { error, .. } => return Err(error),
+        Attempt::Refused { error, .. } => return Err(error.into()),
     };
     let other = way.other();
     tracing::info!(host, said = %first, ?other, "the host's shell did not start the helper; asking the other way");
@@ -244,12 +282,12 @@ pub(crate) fn launch(host: &str, ask: bool, windows: Option<bool>, copying: impl
         // The host said what it runs, and the way that fits it failed: that
         // is why. (The other way was worth the try: a host of this name may
         // run another system by now.)
-        Attempt::Refused { .. } if windows.is_some() => Err(first),
+        Attempt::Refused { .. } if windows.is_some() => Err(first.into()),
         // No PowerShell there either: it isn't Windows, and what was said
         // first is why. (csh says so without the code other shells end with.)
-        Attempt::Refused { code: Some(NOT_FOUND), .. } => Err(first),
-        Attempt::Refused { error, .. } if error.to_lowercase().contains("command not found") => Err(first),
-        Attempt::Refused { error, .. } => Err(error),
+        Attempt::Refused { code: Some(NOT_FOUND), .. } => Err(first.into()),
+        Attempt::Refused { error, .. } if error.to_lowercase().contains("command not found") => Err(first.into()),
+        Attempt::Refused { error, .. } => Err(error.into()),
     }
 }
 
@@ -261,8 +299,8 @@ fn launch_in(
     ask: bool,
     timeout: Duration,
     copying: &mut Option<impl FnOnce()>,
-) -> Result<Attempt, String> {
-    let all = local_binaries();
+) -> Result<Attempt, NotStarted> {
+    let mut all = helpers::found();
     let binaries: Vec<&Binary> = all.iter().filter(|b| dialect.can_start(b)).collect();
     // With no helper here for the hosts asked this way, one a host has on
     // its `PATH` is started right away.
@@ -274,6 +312,10 @@ fn launch_in(
         Started::Ended => return Ok(launch.refused(host)),
     };
     launch.kill();
+    if !all.iter().any(|b| b.runs_on(&system)) {
+        // Unless it was built since they were looked for.
+        all = helpers::look_again();
+    }
     let Some(binary) = all.iter().find(|b| b.runs_on(&system)) else {
         // None here for what the host turned out to be: one on its `PATH`.
         if !on_path {
@@ -283,17 +325,9 @@ fn launch_in(
             }
             launch.kill();
         }
-        return Err(if all.is_empty() {
-            format!(
-                "Terminal Rooster's helper isn't on {host}, and there is none here to copy there. Install \
-                 terminalrooster-remote there (on PATH)."
-            )
-        } else {
-            format!(
-                "{host} is {system}, and this computer has no Terminal Rooster helper for it. Put a \
-                 terminalrooster-remote built for it on PATH there."
-            )
-        });
+        let system = system_name(&system);
+        let why = helpers::none_for(host, &system);
+        return Err(NotStarted::NoHelper { system, why });
     };
     if let Some(copying) = copying.take() {
         copying();
@@ -304,7 +338,7 @@ fn launch_in(
         Started::Serving => Ok(Attempt::Serving(launch)),
         _ => {
             launch.kill();
-            Err(explain(host, &launch.stderr.lines(), "the helper copied there did not start"))
+            Err(explain(host, &launch.stderr.lines(), "the helper copied there did not start").into())
         }
     }
 }
@@ -572,14 +606,21 @@ pub(crate) struct Binary {
     /// Its name on hosts: the version and a hash of its contents.
     pub name: String,
     /// The system and processor it is for (`linux`, `x86_64`).
-    os: String,
-    arch: String,
+    pub os: String,
+    pub arch: String,
 }
 
 impl Binary {
-    fn new(path: PathBuf, os: &str, arch: &str) -> Option<Binary> {
+    /// The one at `path`. `None` when it can't be read, or (unless
+    /// `trusted`) was built from other sources than this program, so that
+    /// the two wouldn't understand each other.
+    fn new(path: PathBuf, os: &str, arch: &str, trusted: bool) -> Option<Binary> {
         use std::hash::Hasher;
         let bytes = std::fs::read(&path).ok()?;
+        if !trusted && !wire::speaks_this(&bytes) {
+            tracing::info!(binary = %path.display(), "a remote helper from another version is left out");
+            return None;
+        }
         let mut h = std::hash::DefaultHasher::new();
         h.write(&bytes);
         // Windows starts a program by its extension.
@@ -591,52 +632,54 @@ impl Binary {
     /// Whether a host that says it is `system` can run it: what `uname -sm`
     /// prints there (`Linux x86_64`), or `Windows` and its processor as
     /// Windows names it (`Windows AMD64`).
-    fn runs_on(&self, system: &str) -> bool {
-        let mut parts = system.split_whitespace();
-        let os = parts.next().unwrap_or("").to_lowercase();
-        let os = match os.as_str() {
-            "darwin" => "macos",
-            // A POSIX shell on Windows names its own layer, with Windows'
-            // version: `MINGW64_NT-10.0-26100` (Git Bash), `MSYS_NT-…`.
-            layer if ["mingw", "msys", "cygwin"].iter().any(|l| layer.starts_with(l)) => "windows",
-            other => other,
-        };
-        let arch = parts.next().unwrap_or("").to_lowercase();
-        let arch = match arch.as_str() {
-            "arm64" => "aarch64",
-            "amd64" => "x86_64",
-            other => other,
-        };
+    pub fn runs_on(&self, system: &str) -> bool {
+        let (os, arch) = system_of(system);
         os == self.os && arch == self.arch
     }
 }
 
-/// The helpers this computer has to copy to hosts, one per system and
-/// processor, found once: a static Linux build next to this program (as
+/// The system and processor a host says it is (see [`Binary::runs_on`]), as
+/// [`std::env::consts`] names them.
+pub(crate) fn system_of(said: &str) -> (String, String) {
+    let mut parts = said.split_whitespace().map(str::to_lowercase);
+    let (os, arch) = (parts.next().unwrap_or_default(), parts.next().unwrap_or_default());
+    let os = match os.as_str() {
+        "darwin" => "macos".to_owned(),
+        // A POSIX shell on Windows names its own layer, with Windows'
+        // version: `MINGW64_NT-10.0-26100` (Git Bash), `MSYS_NT-…`.
+        layer if ["mingw", "msys", "cygwin"].iter().any(|l| layer.starts_with(l)) => "windows".to_owned(),
+        _ => os,
+    };
+    let arch = match arch.as_str() {
+        "arm64" => "aarch64".to_owned(),
+        "amd64" => "x86_64".to_owned(),
+        _ => arch,
+    };
+    (os, arch)
+}
+
+/// What a host says it is, for people: with its system's own name.
+pub(crate) fn system_name(said: &str) -> String {
+    let name = match system_of(said).0.as_str() {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        _ => return said.trim().to_owned(),
+    };
+    format!("{name} {}", said.split_whitespace().nth(1).unwrap_or_default()).trim_end().to_owned()
+}
+
+/// Looks for the helpers this computer has to copy to hosts, one per system
+/// and processor: a static Linux build next to this program (as
 /// `terminalrooster-remote-linux-<processor>`) or in `../lib/terminalrooster`
 /// (where packages put it), or in this build's target folder (`cargo xtask
-/// remote`), and one for Windows named and looked for likewise
+/// remote`), and those for macOS and Windows named and looked for likewise
 /// (`terminalrooster-remote-windows-<processor>.exe`); else
 /// `terminalrooster-remote` next to this program, else this program itself,
 /// for a host like this computer.
-pub(crate) fn local_binaries() -> &'static [Binary] {
-    static FOUND: OnceLock<Vec<Binary>> = OnceLock::new();
-    FOUND.get_or_init(|| {
-        let found = find_binaries();
-        for b in &found {
-            tracing::info!(binary = %b.path.display(), name = %b.name, os = %b.os, arch = %b.arch, "remote helper to copy");
-        }
-        if found.is_empty() {
-            tracing::info!("no remote helper to copy to hosts");
-        }
-        found
-    })
-}
-
-fn find_binaries() -> Vec<Binary> {
+pub(crate) fn find_binaries() -> Vec<Binary> {
     let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     if let Some(path) = std::env::var_os(BINARY_ENV).filter(|p| !p.is_empty()) {
-        return Binary::new(PathBuf::from(path), os, arch).into_iter().collect();
+        return Binary::new(PathBuf::from(path), os, arch, true).into_iter().collect();
     }
     let Some(exe) = std::env::current_exe().ok() else { return Vec::new() };
     let Some(dir) = exe.parent() else { return Vec::new() };
@@ -653,6 +696,7 @@ fn find_binaries() -> Vec<Binary> {
         // puts what is built for that target.
         let others = [
             ("linux", String::new(), vec![format!("{other_arch}-unknown-linux-musl")]),
+            ("macos", String::new(), vec![format!("{other_arch}-apple-darwin")]),
             (
                 "windows",
                 ".exe".to_owned(),
@@ -682,14 +726,14 @@ fn find_binaries() -> Vec<Binary> {
     for (path, os, arch) in candidates {
         // The first for each system and processor.
         if path.is_file() && !found.iter().any(|b| b.os == os && b.arch == arch) {
-            found.extend(Binary::new(path, os, arch));
+            found.extend(Binary::new(path, os, arch, false));
         }
     }
     found
 }
 
 /// Keeps a console program from opening a window of its own on Windows.
-fn no_window(command: &mut Command) {
+pub(crate) fn no_window(command: &mut Command) {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -747,8 +791,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("helper");
         std::fs::write(&file, "the helper").unwrap();
-        let linux = Binary::new(file.clone(), "linux", "x86_64").unwrap();
-        let windows = Binary::new(file, "windows", "x86_64").unwrap();
+        let linux = Binary::new(file.clone(), "linux", "x86_64", true).unwrap();
+        // Found rather than named by the user, it has to be of this version.
+        assert!(Binary::new(file.clone(), "linux", "x86_64", false).is_none());
+        let windows = Binary::new(file.clone(), "windows", "x86_64", true).unwrap();
+        std::fs::write(&file, [b"the helper ".as_slice(), &wire::SPEAKS].concat()).unwrap();
+        assert!(Binary::new(file, "linux", "x86_64", false).is_some());
         assert!(linux.name.starts_with("terminalrooster-remote-") && !linux.name.ends_with(".exe"), "{}", linux.name);
         assert_eq!(windows.name, format!("{}.exe", linux.name));
         // A POSIX shell may be one on Windows; PowerShell is only there.

@@ -344,7 +344,7 @@ impl App {
                     self.note =
                         Some((Note::Done(format!("Copying Terminal Rooster's helper to {host}…")), Instant::now()))
                 }
-                RemoteStatus::Failed(e) => self.problem(e),
+                RemoteStatus::Failed(why) | RemoteStatus::NoHelper { why, .. } => self.problem(why),
                 _ => {}
             },
             Event::Bell(_)

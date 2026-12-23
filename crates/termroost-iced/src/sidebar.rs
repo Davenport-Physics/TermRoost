@@ -288,7 +288,7 @@ impl App {
             RemoteStatus::Connecting => ("connecting…", Tone::Warning, None),
             RemoteStatus::Copying => ("copying Terminal Rooster's helper there…", Tone::Warning, None),
             RemoteStatus::Lost => ("connection lost", Tone::Warning, None),
-            RemoteStatus::Failed(e) => ("can't connect", Tone::Danger, Some(e)),
+            RemoteStatus::Failed(e) | RemoteStatus::NoHelper { why: e, .. } => ("can't connect", Tone::Danger, Some(e)),
             RemoteStatus::Idle | RemoteStatus::Connected => return None,
         };
         let note = text(line).size(MUTED_SIZE).wrapping(text::Wrapping::None).style(theme::tone_text_style(tone));

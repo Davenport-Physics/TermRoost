@@ -45,9 +45,10 @@ use crate::project_form::{ProjectForm, ProjectMsg};
 use crate::recent::{self, RecentMenu, RecentMsg};
 use crate::remote_helpers::{Helpers, HelpersMsg};
 use crate::remotes::{RemotesForm, RemotesMsg};
+use crate::resizable::{DIVIDER, Resize};
 use crate::search::{self, SearchMsg, Searches};
-use crate::side_panel::SideTab;
-use crate::sidebar::ListMenu;
+use crate::side_panel::{PANEL_WIDTH, SideTab};
+use crate::sidebar::{self, ListMenu, SideColumn};
 use crate::standing::{StandingRead, Standings};
 use crate::terminal_view::{self, KeyboardFocus, LastTyped};
 use crate::theme;
@@ -88,6 +89,10 @@ pub struct Prefs {
     /// The dialog of every project's tasks shows the finished ones too.
     pub all_tasks_show_done: bool,
     pub window: Option<WindowGeom>,
+    /// How wide the user made the projects column and the sessions column; a
+    /// small window shows them narrower.
+    pub projects_width: f32,
+    pub sessions_width: f32,
     /// Extra arguments last used per agent kind.
     pub agent_args: HashMap<String, String>,
     /// Switch between `light_theme` and `dark_theme` with the system setting.
@@ -196,6 +201,8 @@ impl Default for Prefs {
             tasks_this_tab_only: false,
             all_tasks_show_done: false,
             window: None,
+            projects_width: SideColumn::Projects.default_width(),
+            sessions_width: SideColumn::Sessions.default_width(),
             agent_args: HashMap::new(),
             follow_system: true,
             theme: themes::DARK.into(),
@@ -696,6 +703,8 @@ pub enum Message {
     PaneClicked(pane_grid::Pane),
     PaneDragged(pane_grid::DragEvent),
     PaneResized(pane_grid::ResizeEvent),
+    /// The right edge of a column at the left was dragged, or double-clicked.
+    ResizeColumn(SideColumn, Resize),
     Split(PaneId, Axis),
     ClosePane(PaneId),
     RestartPane(PaneId),
@@ -2559,6 +2568,7 @@ impl App {
                     self.layout_dirty.insert(tab);
                 }
             }
+            Message::ResizeColumn(column, resize) => self.resize_column(column, resize),
             Message::Split(pane, axis) => {
                 self.flush_pending();
                 if let Some(Outcome::Pane(_)) = self.dispatch(Command::SplitPane { pane, axis })
@@ -3530,13 +3540,13 @@ impl App {
         let base: Element<'_, Message> = if self.settings.is_some() {
             self.view_settings()
         } else {
-            let terminals = self.drop_zone(self.view_main());
-            let mut main =
-                row![self.view_projects(), ui::vertical_divider(), self.view_tabs(), ui::vertical_divider(), terminals]
-                    .height(Length::Fill);
+            let mut beside = row![self.drop_zone(self.view_main())].height(Length::Fill);
+            let mut room = sidebar::TERMINALS_ROOM;
             if self.prefs.panel_open && self.core.state().selected_project.is_some() {
-                main = main.push(ui::vertical_divider()).push(self.view_side_panel());
+                beside = beside.push(ui::vertical_divider()).push(self.view_side_panel());
+                room += DIVIDER + PANEL_WIDTH;
             }
+            let main = self.view_columns(beside.into(), room);
             // The second layer shows a dragged task next to the pointer.
             container(stack![main, self.view_task_drag()]).width(Length::Fill).height(Length::Fill).into()
         };

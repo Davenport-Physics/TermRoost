@@ -29,6 +29,7 @@ use crate::mythos::MythosMsg;
 use crate::notify::{Category, Notice};
 use crate::on_escape::on_escape;
 use crate::reorder::reorder;
+use crate::resizable::{DIVIDER, Resize, Widths, resizable};
 use crate::standing::{count_text, uncommitted_label};
 use crate::theme::{self, BOLD, SEMIBOLD, Tone};
 use crate::ui::{self, ICON_BUTTON_WIDTH, icon_button, icon_button_maybe, tip};
@@ -48,6 +49,37 @@ const HEADER_PADDING: Padding = Padding { top: 10.0, right: COLUMN_PADDING, bott
 /// The room "Projects" needs over the list of them.
 const HEADING_WIDTH: f32 = 46.0;
 const HEADING_HEIGHT: f32 = 18.0;
+
+/// The most either column can be made to take.
+const MOST_WIDTH: f32 = 480.0;
+/// What the terminals keep of the window's width, however wide the columns
+/// were made: enough for some forty characters a line.
+pub const TERMINALS_ROOM: f32 = 340.0;
+
+/// A column at the left, as wide as the user makes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SideColumn {
+    Projects,
+    Sessions,
+}
+
+impl SideColumn {
+    pub const fn default_width(self) -> f32 {
+        match self {
+            Self::Projects => 190.0,
+            Self::Sessions => 210.0,
+        }
+    }
+
+    /// The least its header's buttons fit in: the projects column has none to
+    /// spare once all of them show, with their counts.
+    const fn least_width(self) -> f32 {
+        match self {
+            Self::Projects => 190.0,
+            Self::Sessions => 170.0,
+        }
+    }
+}
 
 /// Powerline's branch symbol, which the bundled JetBrains Mono has.
 const BRANCH_SYMBOL: &str = "\u{E0A0}";
@@ -408,6 +440,44 @@ impl App {
         )
     }
 
+    /// The two columns at the left, with `beside` right of them, which keeps
+    /// `room` of the window's width.
+    pub(crate) fn view_columns<'a>(&'a self, beside: Element<'a, Message>, room: f32) -> Element<'a, Message> {
+        let column = |column: SideColumn, content, rest, beside| {
+            let widths =
+                Widths { width: self.column_width(column), least: column.least_width(), most: MOST_WIDTH, beside };
+            resizable(content, rest, widths, move |resize| Message::ResizeColumn(column, resize)).into()
+        };
+        // In a small window the sessions give way first, down to their least.
+        let sessions = column(SideColumn::Sessions, self.view_tabs(), beside, room);
+        let room = room + DIVIDER + SideColumn::Sessions.least_width();
+        column(SideColumn::Projects, self.view_projects(), sessions, room)
+    }
+
+    fn column_width(&self, column: SideColumn) -> f32 {
+        match column {
+            SideColumn::Projects => self.prefs.projects_width,
+            SideColumn::Sessions => self.prefs.sessions_width,
+        }
+    }
+
+    pub(crate) fn resize_column(&mut self, column: SideColumn, resize: Resize) {
+        let width = match column {
+            SideColumn::Projects => &mut self.prefs.projects_width,
+            SideColumn::Sessions => &mut self.prefs.sessions_width,
+        };
+        match resize {
+            Resize::To(to) => {
+                *width = to;
+                return;
+            }
+            Resize::Done => {}
+            Resize::Reset => *width = column.default_width(),
+        }
+        // Not at every step of a drag.
+        self.mark_prefs();
+    }
+
     pub(crate) fn view_projects(&self) -> Element<'_, Message> {
         let s = self.core.state();
         // The heading takes what the buttons leave, and goes if that's too
@@ -471,7 +541,7 @@ impl App {
             Some(recent) => (recent, list.into()),
         };
         container(column![header, self.project_search_box(), recent, list, self.all_tasks_button()])
-            .width(190)
+            .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::side_column)
             .into()
@@ -614,7 +684,11 @@ impl App {
     pub(crate) fn view_tabs(&self) -> Element<'_, Message> {
         let s = self.core.state();
         let Some(project) = s.selected_project.and_then(|p| s.project(p)) else {
-            return container(space::horizontal()).width(210).height(Length::Fill).style(theme::side_column).into();
+            return container(space::horizontal())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(theme::side_column)
+                .into();
         };
         let mut header = row![
             column![
@@ -650,7 +724,7 @@ impl App {
         }
         let heading = heading.padding(Padding { left: HEADER_PADDING.left, right: COLUMN_PADDING, ..Padding::ZERO });
         container(column![header, heading, ui::scroll(items).height(Length::Fill)].spacing(6))
-            .width(210)
+            .width(Length::Fill)
             .height(Length::Fill)
             .style(theme::side_column)
             .into()
@@ -777,7 +851,7 @@ mod tests {
     use termroost_core::Command;
 
     use super::*;
-    use crate::connections::tests::{app_in, shot};
+    use crate::connections::tests::{app_in, shot, shot_at};
 
     fn dir(parts: &[&str]) -> PathBuf {
         parts.iter().collect()
@@ -805,6 +879,14 @@ mod tests {
             let _ = app.update(Message::SelectProject(project));
             shot(&app, name);
         }
+        // As narrow as they get, and wide enough for all of it. The right
+        // panel leaves them less in this window.
+        let _ = app.update(Message::ClosePanel);
+        for (name, projects, sessions) in [("columns-narrow", 0.0, 0.0), ("columns-wide", 400.0, 380.0)] {
+            (app.prefs.projects_width, app.prefs.sessions_width) = (projects, sessions);
+            shot(&app, name);
+        }
+        shot_at(&app, iced::Point::new(400.0, 500.0), "columns-edge-pointed-at");
     }
 
     #[test]

@@ -12,6 +12,9 @@ use crate::keymap::Action;
 use crate::theme;
 use crate::ui::{self, icon_button};
 
+/// How wide the right panel is.
+pub const PANEL_WIDTH: f32 = 300.0;
+
 /// Which tab the right panel shows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SideTab {
@@ -102,7 +105,7 @@ impl App {
             SideTab::Run => self.view_runs(),
         };
         container(column![header, body].spacing(12).padding([10, 12]))
-            .width(300)
+            .width(PANEL_WIDTH)
             .height(Length::Fill)
             .style(theme::side_column)
             .into()

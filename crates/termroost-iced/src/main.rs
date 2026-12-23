@@ -56,6 +56,7 @@ mod recycle_bin;
 mod remote_helpers;
 mod remotes;
 mod reorder;
+mod resizable;
 mod reveal;
 mod runs;
 mod search;

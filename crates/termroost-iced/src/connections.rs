@@ -407,8 +407,22 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn shot_of(app: &App, view: Element<'_, Message>, name: &str) {
+        picture(app, view, None, name);
+    }
+
+    /// [`shot`] with the pointer there.
+    pub(crate) fn shot_at(app: &App, pointer: iced::Point, name: &str) {
+        picture(app, app.view(), Some(pointer), name);
+    }
+
+    fn picture(app: &App, view: Element<'_, Message>, pointer: Option<iced::Point>, name: &str) {
         let Ok(out) = std::env::var("TR_SHOT_DIR") else { return };
-        let picture = simulator_of(view).snapshot(&app.theme()).unwrap();
+        let mut ui = simulator_of(view);
+        if let Some(position) = pointer {
+            ui.point_at(position);
+            let _ = ui.simulate([iced::Event::Mouse(iced::mouse::Event::CursorMoved { position })]);
+        }
+        let picture = ui.snapshot(&app.theme()).unwrap();
         assert!(picture.matches_image(PathBuf::from(out).join(name)).unwrap());
     }
 

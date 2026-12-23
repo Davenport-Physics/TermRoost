@@ -522,9 +522,12 @@ impl App {
         let projects: Vec<&Project> = s.projects_in(group.id).collect();
         let open = searching || !group.collapsed;
         let chevron = icon(if open { Icon::ChevronDown } else { Icon::ChevronRight }, 12.0, theme::muted);
-        let mut label = row![chevron, text(&group.name).size(13).font(SEMIBOLD).width(Length::Fill)]
-            .spacing(6)
-            .align_y(Alignment::Center);
+        let mut label = row![
+            chevron,
+            text(&group.name).size(13).font(SEMIBOLD).width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
         let mut selected = false;
         if !open {
             // Closed, it stands for its projects: their alerts, and the selection.
@@ -574,7 +577,7 @@ impl App {
         let machine = self.core.project_machine(p.id);
         let selected = s.selected_project == Some(p.id);
         let label = column![
-            row![text(&p.name).size(NAME_SIZE).width(Length::Fill)]
+            row![text(&p.name).size(NAME_SIZE).width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph)]
                 .extend(self.marks_of(&[p]))
                 .spacing(4)
                 .align_y(Alignment::Center),
@@ -615,7 +618,7 @@ impl App {
         };
         let mut header = row![
             column![
-                text(&project.name).size(15).font(SEMIBOLD),
+                text(&project.name).size(15).font(SEMIBOLD).wrapping(text::Wrapping::WordOrGlyph),
                 place_line(&self.core.project_machine(project.id), &project.working_dir),
             ]
             .spacing(1)

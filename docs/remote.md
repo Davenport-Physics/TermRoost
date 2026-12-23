@@ -42,7 +42,7 @@ The helper Terminal Rooster copies comes with it, one per system:
 - **The Windows installer** brings those for Linux and macOS (each for Intel or AMD and for ARM processors) and for Windows (Intel or AMD).
 - **The Linux packages** bring the one for Linux on the processor they are for.
 
-If you built Terminal Rooster yourself, it may have only the one for its own system. When a host needs another, Terminal Rooster offers to build it, and connects once that's done. **Settings → Remote hosts** shows which are missing, and builds them too. Building installs what it needs first: see [Development](development.md#the-helper-for-remote-hosts).
+If you built Terminal Rooster yourself, it may have only the one for its own system. When a host needs another, Terminal Rooster offers to build it, then connects. The build runs in a terminal in the dialog: scroll back in it, copy from it, or stop it with `Ctrl+C`. It goes on when you close the dialog, not when you quit Terminal Rooster. **Settings → Remote hosts** shows which helpers are missing, and builds them too. Building installs what it needs first: see [Development](development.md#the-helper-for-remote-hosts).
 
 Where there is no helper for a computer and none can be built, put `terminalrooster-remote` on that computer's `PATH` (from a package for its system, or built there with `cargo build --release -p termroost-remote`), and it is started from there. If a computer can't run what it gets, the sidebar says so.
 

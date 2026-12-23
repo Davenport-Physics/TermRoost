@@ -86,18 +86,37 @@ const BRANCH_SYMBOL: &str = "\u{E0A0}";
 
 /// A git branch (or detached commit) with the branch symbol, cut to `max` characters.
 pub fn branch_label<'a>(head: &Head, size: f32, max: usize) -> Element<'a, Message> {
+    let name = cut_end(&head.to_string(), |s| s.chars().count() <= max);
+    with_branch_symbol(text(name).size(size).wrapping(text::Wrapping::None), size)
+}
+
+/// [`branch_label`] in the size of [`muted_text`], as much of it as the width
+/// it is given has room for.
+fn fitted_branch<'a>(head: &Head) -> Element<'a, Message> {
     let name = head.to_string();
-    let name = if name.chars().count() > max {
-        format!("{}…", name.chars().take(max.saturating_sub(1)).collect::<String>())
-    } else {
-        name
-    };
+    let name = responsive(move |room| {
+        let name = cut_end(&name, |s| muted_width(s) <= room.width);
+        text(name).size(MUTED_SIZE).wrapping(text::Wrapping::None).into()
+    });
+    with_branch_symbol(name.height(text::LineHeight::default().to_absolute(MUTED_SIZE.into())), MUTED_SIZE)
+}
+
+/// As much of the start of `name` as `fits`, with "…" for the rest.
+fn cut_end(name: &str, fits: impl Fn(&str) -> bool) -> String {
+    if fits(name) {
+        return name.to_owned();
+    }
+    let mut starts = name.char_indices().rev().map(|(end, _)| format!("{}…", &name[..end]));
+    starts.find(|s| fits(s)).unwrap_or_else(|| "…".to_owned())
+}
+
+fn with_branch_symbol<'a>(name: impl Into<Element<'a, Message>>, size: f32) -> Element<'a, Message> {
     row![
         text(BRANCH_SYMBOL)
             .font(theme::MONO)
             .size(size)
             .style(|t: &iced::Theme| text::Style { color: Some(theme::accent(t)) }),
-        text(name).size(size).wrapping(text::Wrapping::None),
+        name.into(),
     ]
     .spacing(4)
     .align_y(Alignment::Center)
@@ -368,10 +387,6 @@ pub fn standing_mark<'a>(glyph: Icon, n: usize, tone: Tone, label: String) -> El
     let mark = row![icon(glyph, 12.0, color), count].spacing(2).align_y(Alignment::Center);
     tip(mark, label, tooltip::Position::Bottom)
 }
-
-/// How many characters of a branch's name show beside one of those marks,
-/// and beside two.
-const BRANCH_BESIDE_MARKS: [usize; 2] = [19, 14];
 
 impl App {
     /// For a remote project whose host isn't connected: a line saying so,
@@ -744,12 +759,9 @@ impl App {
         .into_iter()
         .flatten()
         .collect();
-        let Some(max) = marks.len().checked_sub(1).map(|i| BRANCH_BESIDE_MARKS[i]) else {
-            return branch_label(head, 11.0, 24);
-        };
-        // The branch gives up the room, and is cut at the marks if still too long.
-        let branch = container(branch_label(head, 11.0, max)).width(Length::Fill).clip(true);
-        row![branch, row(marks).spacing(6)].spacing(6).align_y(Alignment::Center).into()
+        // The branch gives up the room for them.
+        let line = row![fitted_branch(head)].spacing(6).align_y(Alignment::Center);
+        if marks.is_empty() { line.into() } else { line.push(row(marks).spacing(6)).into() }
     }
 
     fn tab_item<'a>(&'a self, project: &'a Project, tab: &'a Tab) -> Element<'a, Message> {
@@ -851,7 +863,7 @@ mod tests {
     use termroost_core::Command;
 
     use super::*;
-    use crate::connections::tests::{app_in, shot, shot_at};
+    use crate::connections::tests::{app_in, shot, shot_at, shows};
 
     fn dir(parts: &[&str]) -> PathBuf {
         parts.iter().collect()
@@ -887,6 +899,37 @@ mod tests {
             shot(&app, name);
         }
         shot_at(&app, iced::Point::new(400.0, 500.0), "columns-edge-pointed-at");
+    }
+
+    #[test]
+    fn a_wider_column_shows_more_of_a_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        let working_dir = dir.path().to_path_buf();
+        app.dispatch(Command::CreateProject { name: "app".into(), working_dir, shell: None, host: None }).unwrap();
+        let branch = "feature/a-branch-named-after-all-that-it-is-for";
+        let repo = git::Repo {
+            machine: Default::default(),
+            worktree: dir.path().into(),
+            git_dir: dir.path().join(".git"),
+            common_dir: dir.path().join(".git"),
+        };
+        let status = git::Status { repo, head: Some(Head::Branch(branch.into())) };
+        let place = app.tab_place(app.core.state().active_tab().unwrap());
+        app.git.insert(place, Some(status));
+        // (The bar over the terminals has it too, but cut.)
+        assert!(!shows(&app, branch));
+        app.prefs.sessions_width = 400.0;
+        assert!(shows(&app, branch));
+    }
+
+    #[test]
+    fn a_branch_is_cut_at_its_end_to_what_fits() {
+        let to = |max| cut_end("bugfix/größe", |s| s.chars().count() <= max);
+        assert_eq!(to(12), "bugfix/größe");
+        assert_eq!(to(11), "bugfix/grö…");
+        assert_eq!(to(2), "b…");
+        assert_eq!((to(1), to(0)), ("…".to_owned(), "…".to_owned()), "there is always something to show");
     }
 
     #[test]

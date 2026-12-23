@@ -6,7 +6,7 @@ use iced::widget::{
     Button, Checkbox, Column, Scrollable, TextInput, Toggler, button, checkbox, column, container, row, scrollable,
     space, text, text_input, toggler, tooltip,
 };
-use iced::{Alignment, Element, Length, Theme};
+use iced::{Alignment, Element, Length, Padding, Theme};
 
 use crate::app::Message;
 use crate::icons::{Icon, icon};
@@ -17,6 +17,10 @@ const ICON_SIZE: f32 = 14.0;
 const ICON_PADDING: f32 = 4.0;
 /// Width (and height) of an [`icon_button`].
 pub const ICON_BUTTON_WIDTH: f32 = ICON_SIZE + 2.0 * ICON_PADDING;
+/// The padding over and under the icon in a [`line_button`].
+const LINE_BUTTON_PADDING: f32 = 2.0;
+/// Height of a [`line_button`].
+pub const LINE_BUTTON_HEIGHT: f32 = ICON_SIZE + 2.0 * LINE_BUTTON_PADDING;
 
 /// `content` with a tooltip. Each line break in `label` starts a smaller,
 /// dimmer line under the first, such as for a keyboard shortcut.
@@ -42,9 +46,24 @@ pub fn icon_button<'a>(glyph: Icon, msg: Message, label: impl Into<String>) -> E
 
 /// An [`icon_button`] that is disabled without `msg`.
 pub fn icon_button_maybe<'a>(glyph: Icon, msg: Option<Message>, label: impl Into<String>) -> Element<'a, Message> {
+    padded_icon_button(glyph, msg, label, ICON_PADDING.into())
+}
+
+/// An [`icon_button_maybe`] that is less tall, to sit on a line of small text
+/// without reaching over the one above.
+pub fn line_button<'a>(glyph: Icon, msg: Option<Message>, label: impl Into<String>) -> Element<'a, Message> {
+    padded_icon_button(glyph, msg, label, [LINE_BUTTON_PADDING, ICON_PADDING].into())
+}
+
+fn padded_icon_button<'a>(
+    glyph: Icon,
+    msg: Option<Message>,
+    label: impl Into<String>,
+    padding: Padding,
+) -> Element<'a, Message> {
     let ink = |t: &Theme| theme::ink(t).scale_alpha(0.78);
     tip(
-        button(icon(glyph, ICON_SIZE, ink)).padding(ICON_PADDING).style(theme::button_ghost).on_press_maybe(msg),
+        button(icon(glyph, ICON_SIZE, ink)).padding(padding).style(theme::button_ghost).on_press_maybe(msg),
         label,
         tooltip::Position::Bottom,
     )

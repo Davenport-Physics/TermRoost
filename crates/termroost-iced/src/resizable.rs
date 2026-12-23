@@ -330,8 +330,10 @@ pub(crate) mod tests {
 
     use iced::advanced::clipboard;
     use iced::advanced::renderer::Headless as _;
+    use iced::advanced::widget::Operation as _;
     use iced::mouse::{Button, Cursor, Event as Mouse, Interaction};
     use iced_test::runtime::user_interface::{Cache, State, UserInterface};
+    use iced_test::selector::{Bounded, Selector as _};
     use termroost_core::Command;
 
     use super::*;
@@ -339,8 +341,8 @@ pub(crate) mod tests {
     use crate::connections::tests::app_in;
     use crate::sidebar::{SideColumn, TERMINALS_ROOM};
 
-    const PRESS: Event = Event::Mouse(Mouse::ButtonPressed(Button::Left));
-    const RELEASE: Event = Event::Mouse(Mouse::ButtonReleased(Button::Left));
+    pub(crate) const PRESS: Event = Event::Mouse(Mouse::ButtonPressed(Button::Left));
+    pub(crate) const RELEASE: Event = Event::Mouse(Mouse::ButtonReleased(Button::Left));
 
     /// The app's window with a pointer in it. What the app is told changes
     /// what shows next, and the widgets keep their state meanwhile, as in the
@@ -403,8 +405,32 @@ pub(crate) mod tests {
             messages
         }
 
+        /// Where all that says `text` is, from the top.
+        pub(crate) fn places(&mut self, text: &str) -> Vec<Rectangle> {
+            let mut all = text.find_all();
+            self.see(|ui, renderer| ui.operate(renderer, &mut widget::operation::black_box(&mut all)));
+            let widget::operation::Outcome::Some(found) = all.finish() else { panic!("not looked for {text}") };
+            let mut found: Vec<Rectangle> = found.iter().map(Bounded::bounds).collect();
+            found.sort_by(|a, b| a.y.total_cmp(&b.y));
+            found
+        }
+
+        /// What it looks like, a pixel for each of its own.
+        pub(crate) fn picture(&mut self) -> image::RgbaImage {
+            let (pointer, size, theme) = (self.pointer, self.size, self.app.theme());
+            let base = iced::theme::Base::base(&theme);
+            let physical = Size::new(size.width as u32, size.height as u32);
+            let rgba = self.see(|ui, renderer| {
+                let redraw = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+                ui.update(&[redraw], pointer, renderer, &mut clipboard::Null, &mut Vec::new());
+                ui.draw(renderer, &theme, &renderer::Style { text_color: base.text_color }, pointer);
+                renderer.screenshot(physical, 1.0, base.background_color)
+            });
+            image::RgbaImage::from_raw(physical.width, physical.height, rgba).unwrap()
+        }
+
         /// What the pointer looks like where it is.
-        fn looks(&mut self) -> Interaction {
+        pub(crate) fn looks(&mut self) -> Interaction {
             let pointer = self.pointer;
             self.see(|ui, renderer| match ui.update(&[], pointer, renderer, &mut clipboard::Null, &mut Vec::new()).0 {
                 State::Updated { mouse_interaction, .. } => mouse_interaction,

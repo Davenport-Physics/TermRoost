@@ -1218,6 +1218,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_quick_button_of_another_session_leaves_the_one_on_screen() {
+        let dir = tempfile::tempdir().unwrap();
+        let Some((mut app, tab, worktree)) = app_with_worktree(dir.path()) else {
+            return eprintln!("git not available; skipping");
+        };
+        let main = app.core.state().tabs.iter().find(|t| t.id != tab).unwrap().id;
+        let _ = app.update(Message::SelectTab(main));
+        quick_remove(&mut app, tab, &worktree);
+        assert!(app.dialog.is_none(), "nothing asked");
+        assert!(app.core.state().tab(tab).is_none(), "its session closed at once");
+        assert_eq!(app.active_tab_id(), Some(main));
+        // git is done before its folder goes.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let root = dir.path().join("app");
+        while worktree.exists() || git(&root, &["rev-parse", "--verify", "-q", "refs/heads/feature"]) {
+            assert!(std::time::Instant::now() < deadline, "the worktree or its branch is still there");
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+
+    #[test]
     fn the_quick_button_asks_when_work_would_be_lost() {
         let dir = tempfile::tempdir().unwrap();
         let Some((mut app, tab, worktree)) = app_with_worktree(dir.path()) else {

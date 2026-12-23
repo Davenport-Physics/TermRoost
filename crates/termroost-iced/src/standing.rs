@@ -224,7 +224,7 @@ impl App {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
 
     use termroost_core::git::{Change, FileStatus};
@@ -247,6 +247,13 @@ mod tests {
         let modified = Change { status: FileStatus::Modified, ignored: false };
         let changed = Some(Changed::of(Path::new(worktree), files.iter().map(|f| (f.as_str(), modified))));
         StandingRead { worktree: worktree.into(), host: None, changed, stamp, unmerged }
+    }
+
+    /// Has `app` believe this many changes and unmerged commits are in
+    /// `worktree`.
+    pub(crate) fn stand(app: &mut App, worktree: &Path, changes: usize, commits: usize) {
+        let read = read_of(worktree.to_str().unwrap(), changes, Some(1), Some(Some(commits)));
+        app.standings.take(read, Instant::now());
     }
 
     #[test]

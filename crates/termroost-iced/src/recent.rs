@@ -295,7 +295,7 @@ impl App {
             .on_press(Message::SelectProject(p.id))
             .on_right_press(Message::Recent(RecentMsg::Menu(Some(RecentMenu::Project(p.id)))));
         // The marks line up with the list's, which leaves room for buttons.
-        let item = list_item(body, beside_line(NAME_SIZE, None), selected, false);
+        let item = list_item(body, Some(beside_line(NAME_SIZE, None)), selected, false);
         // The folder can be copied from that room, while the pointer is over
         // the row: there it hides neither the name nor the marks.
         let dir = place_path(&self.core.project_machine(p.id), &p.working_dir);
@@ -337,7 +337,8 @@ impl App {
             .indent(ICON_BUTTON_WIDTH - COUNT_MENU_WIDTH)
             .content_toggles();
         let more = beside_line(theme::TEXT_SM, Some(more.into()));
-        let mut section = column![list_item(body, more, folded && selected(&recent), false)].spacing(LIST_SPACING);
+        let mut section =
+            column![list_item(body, Some(more), folded && selected(&recent), false)].spacing(LIST_SPACING);
         if !folded {
             let rows = Column::with_children(recent.iter().map(|p| self.recent_item(p))).spacing(LIST_SPACING);
             section = section.push(container(ui::scroll(rows)).max_height(self.recent_room()));
@@ -351,7 +352,7 @@ impl App {
         }
         let label = label.push(ui::badge(s.projects.len().to_string(), Tone::Neutral));
         let body = mouse_area(container(label).padding(LINE_PADDING).width(Length::Fill)).on_press(fold(Section::All));
-        let all = list_item(body, beside_line(theme::TEXT_SM, None), folded && selected(&others), false);
+        let all = list_item(body, Some(beside_line(theme::TEXT_SM, None)), folded && selected(&others), false);
 
         let sections = column![section, space().height(SECTION_GAP), all];
         Some(

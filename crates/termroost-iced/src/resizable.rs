@@ -715,4 +715,27 @@ pub(crate) mod tests {
         w.moves(DEFAULTS[0], 300.0);
         assert_eq!(w.looks(), Interaction::ResizingHorizontally, "let go: it can be taken again");
     }
+
+    #[test]
+    fn a_pop_up_leaves_an_edge_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut w = window(dir.path());
+        let x = DEFAULTS[0];
+        w.moves(x, 300.0);
+        w.happens(&[PRESS]);
+        w.moves(x + 20.0, 300.0);
+        w.app.toasts.push(crate::notify::Toast {
+            about: crate::notify::About::Pane(termroost_core::PaneId(1)),
+            entry: 1,
+            notice: crate::notify::Notice::shell_exited(1),
+            place: "Session 1".into(),
+            shown: std::time::Instant::now(),
+        });
+        w.moves(x + 40.0, 300.0);
+        assert_eq!(w.saved()[0], x + 40.0);
+        w.app.toasts.clear();
+        w.moves(x + 60.0, 300.0);
+        w.happens(&[RELEASE]);
+        assert_eq!(w.columns()[0], x + 60.0);
+    }
 }

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use iced::futures::StreamExt as _;
-use iced::widget::{column, container, operation, pane_grid, row, stack, text_editor};
+use iced::widget::{column, container, operation, pane_grid, row, space, stack, text_editor};
 use iced::{Element, Length, Subscription, Task, keyboard, window};
 use serde::{Deserialize, Serialize};
 use termroost_core::agent::key::Permission;
@@ -3550,8 +3550,11 @@ impl App {
             // The second layer shows a dragged task next to the pointer.
             container(stack![main, self.view_task_drag()]).width(Length::Fill).height(Length::Fill).into()
         };
-        let base: Element<'_, Message> =
-            if self.toasts.is_empty() { base } else { stack![base, self.view_toasts()].into() };
+        // A layer without pop-ups too: widgets are matched to their state by
+        // where they are, so one coming or going would otherwise reset all
+        // that is under it (an edge held, how far a list is scrolled).
+        let toasts = if self.toasts.is_empty() { space().into() } else { self.view_toasts() };
+        let base: Element<'_, Message> = stack![base, toasts].into();
         let base: Element<'_, Message> = match &self.dialog {
             Some(d) => stack![base, self.view_dialog(d)].into(),
             None => base,

@@ -7,6 +7,7 @@ use termroost_core::session::nvim_themes;
 
 use super::code::CodeEditor;
 use super::code_theme::{CodeTheme, Page};
+use super::markdown::{self, MarkdownDoc};
 use super::picture::{self, PictureDoc, Zoom};
 use super::text::char_column;
 use super::{Conflict, DocId, DocKind, EditorMsg, FILE_EDITOR, MenuOf, OpenFile, Side, TextDoc, highlight, keys};
@@ -110,6 +111,14 @@ impl App {
                 let framed =
                     container(view).padding(1).width(Length::Fill).height(Length::Fill).style(theme::terminal_frame);
                 column![framed, deleted_banner(id, p.deleted), self.picture_status(doc, p)].into()
+            }
+            DocKind::Markdown(m) => {
+                let id = doc.id;
+                let page =
+                    markdown::page(m, &self.theme()).map(move |url| Message::Editor(EditorMsg::MarkdownLink(id, url)));
+                let framed =
+                    container(page).padding(1).width(Length::Fill).height(Length::Fill).style(theme::terminal_frame);
+                column![framed, deleted_banner(id, m.deleted), self.markdown_status(doc, m)].into()
             }
             // Neovim or Vim: a terminal like the session's, with the keyboard
             // unless a dialog is open; under it, an offer of the file's
@@ -381,6 +390,25 @@ impl App {
         line.push(zoom).padding([3, 8]).into()
     }
 
+    /// Under a Markdown file shown formatted: the file, and the way to edit it.
+    fn markdown_status<'a>(&'a self, doc: &'a OpenFile, m: &'a MarkdownDoc) -> Element<'a, Message> {
+        let blocks = match m.file.items.len() {
+            1 => "1 block".to_owned(),
+            n => format!("{n} blocks"),
+        };
+        row![
+            container(muted_text(self.doc_label(&doc.path)).wrapping(text::Wrapping::None))
+                .width(Length::Fill)
+                .clip(true),
+            muted_text(format!("Formatted  ·  {blocks}")).wrapping(text::Wrapping::None),
+            status_button("Edit", theme::button_ghost).on_press(Message::Editor(EditorMsg::AsText(doc.id))),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .padding([3, 8])
+        .into()
+    }
+
     /// Under the editor: the file, where the cursor is, and how the file is stored.
     fn status_line<'a>(&'a self, doc: &'a OpenFile, t: &'a TextDoc) -> Element<'a, Message> {
         let at = t.content.cursor().position;
@@ -400,6 +428,15 @@ impl App {
         let mut line = row![container(about).width(Length::Fill).clip(true)].spacing(12).align_y(Alignment::Center);
         line = line.push(self.problems_button(t));
         line = line.push(muted_text(info.join("  ·  ")).wrapping(text::Wrapping::None));
+        // So is a Markdown file's formatted page.
+        if markdown::is_markdown(&doc.path) {
+            let read = status_button("Read formatted", theme::button_ghost);
+            line = line.push(if t.modified() || t.saving {
+                tip(read, "Save first", tooltip::Position::Top)
+            } else {
+                read.on_press(Message::Editor(EditorMsg::AsMarkdown(doc.id))).into()
+            });
+        }
         // An SVG's picture is drawn from the file, so it shows once saved.
         if picture::has_text(&doc.path) {
             let show = status_button("Show picture", theme::button_ghost);

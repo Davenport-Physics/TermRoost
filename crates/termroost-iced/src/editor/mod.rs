@@ -18,6 +18,7 @@ pub(crate) mod history;
 mod info;
 mod keys;
 mod language;
+mod markdown;
 pub(crate) mod media;
 mod menu;
 mod minimap;
@@ -51,6 +52,8 @@ use disk::{FileText, OnDisk, Reaction, SaveError, Stamp};
 pub use find::Finder;
 use history::{History, Snapshot};
 pub use language::Lsp;
+pub use markdown::is_markdown;
+use markdown::{FileMarkdown, MarkdownDoc};
 pub use menu::{Popup, PopupKind};
 use picture::{FilePicture, PictureDoc, Zoom};
 pub use text::{Format, Indent};
@@ -170,7 +173,8 @@ impl OpenFile {
             DocKind::Terminal { name, .. } => external::is_vim(name),
             DocKind::Picture(_)
             | DocKind::Media(_)
-            | DocKind::Restored(OpenAs::Picture | OpenAs::Media)
+            | DocKind::Markdown(_)
+            | DocKind::Restored(OpenAs::Picture | OpenAs::Media | OpenAs::Markdown)
             | DocKind::Commit(_)
             | DocKind::Changes(_)
             | DocKind::Map(_) => false,
@@ -185,6 +189,8 @@ pub enum DocKind {
     Text(Box<TextDoc>),
     Picture(Box<PictureDoc>),
     Media(Box<media::MediaDoc>),
+    /// A Markdown file, shown formatted.
+    Markdown(Box<MarkdownDoc>),
     /// Open before a restart, not read (or its editor not started) yet.
     Restored(OpenAs),
     /// A terminal editor (Neovim, Vim) has it open.
@@ -215,6 +221,8 @@ pub enum OpenAs {
     Terminal,
     Picture,
     Media,
+    /// Formatted, as a Markdown file is read.
+    Markdown,
 }
 
 /// A text file in the built-in editor.
@@ -360,6 +368,16 @@ pub enum EditorMsg {
     AsText(DocId),
     /// Show an SVG's picture instead of its text.
     AsPicture(DocId),
+    /// A Markdown file was read and laid out (or can't be shown, and why).
+    MarkdownLoaded(DocId, Result<FileMarkdown, String>),
+    /// A Markdown file shown formatted changed on disk, and was read again.
+    MarkdownReloaded(DocId, Result<FileMarkdown, String>),
+    /// Show a Markdown file formatted instead of its text.
+    AsMarkdown(DocId),
+    /// A link was clicked in a Markdown file shown formatted.
+    MarkdownLink(DocId, String),
+    /// The browser was asked to open a link (or couldn't be, and why).
+    LinkOpened(Result<(), String>),
     /// Number the lines of files, or don't (from Settings).
     LineNumbers(bool),
     /// Show files in miniature beside their text, or don't (from Settings).
@@ -449,6 +467,8 @@ impl EditorMsg {
                 | EditorMsg::Reloaded(..)
                 | EditorMsg::PictureLoaded(..)
                 | EditorMsg::PictureReloaded(..)
+                | EditorMsg::MarkdownLoaded(..)
+                | EditorMsg::MarkdownReloaded(..)
                 | EditorMsg::MediaLoaded(..)
                 | EditorMsg::Media(..)
                 | EditorMsg::MediaTick
@@ -613,6 +633,7 @@ impl App {
             return match how {
                 OpenAs::Picture => self.read_picture(id, path),
                 OpenAs::Media => self.read_media(id, path),
+                OpenAs::Markdown => self.read_markdown(id, path, EditorMsg::MarkdownLoaded),
                 _ => self.read_doc(id, path),
             };
         }
@@ -647,11 +668,19 @@ impl App {
             DocKind::Loading
             | DocKind::Picture(_)
             | DocKind::Media(_)
+            | DocKind::Markdown(_)
             | DocKind::Restored(_)
             | DocKind::Terminal { .. }
             | DocKind::Commit(_)
             | DocKind::Changes(_)
             | DocKind::Map(_) => None,
+        }
+    }
+
+    fn markdown_mut(&mut self, id: DocId) -> Option<&mut MarkdownDoc> {
+        match &mut self.doc_mut(id)?.kind {
+            DocKind::Markdown(m) => Some(m),
+            _ => None,
         }
     }
 
@@ -795,6 +824,7 @@ impl App {
             DocKind::Loading
             | DocKind::Picture(_)
             | DocKind::Media(_)
+            | DocKind::Markdown(_)
             | DocKind::Restored(_)
             | DocKind::Commit(_)
             | DocKind::Changes(_)
@@ -954,9 +984,9 @@ impl App {
         })
     }
 
-    /// Shows an open SVG's text, in the editor files open in.
+    /// Shows an open SVG's text, or a Markdown file's, in the editor files open in.
     fn show_as_text(&mut self, id: DocId) -> Task<Message> {
-        if !matches!(self.doc(id), Some((_, d)) if matches!(d.kind, DocKind::Picture(_))) {
+        if !matches!(self.doc(id), Some((_, d)) if matches!(d.kind, DocKind::Picture(_) | DocKind::Markdown(_))) {
             return Task::none();
         }
         self.open_as_text(id)
@@ -987,6 +1017,98 @@ impl App {
         let path = doc.path.clone();
         self.open_files_dirty = true;
         self.read_picture(id, path)
+    }
+
+    /// Reads a Markdown file and lays it out, on a thread; answered with `done`.
+    fn read_markdown(
+        &self,
+        id: DocId,
+        path: PathBuf,
+        done: fn(DocId, Result<FileMarkdown, String>) -> EditorMsg,
+    ) -> Task<Message> {
+        let machine = self.doc_machine(id);
+        let (tx, rx) = async_channel::bounded(1);
+        std::thread::spawn(move || {
+            let _ = tx.send_blocking(markdown::read(&machine, &path));
+        });
+        Task::perform(async move { rx.recv().await.unwrap_or_else(|_| Err("reading it stopped".into())) }, move |r| {
+            Message::Editor(done(id, r))
+        })
+    }
+
+    /// Opens a Markdown file formatted in the visible session, or shows it
+    /// formatted if it is open already. Its text, if that has changes not
+    /// saved, stays: those would not show.
+    pub(crate) fn open_formatted(&mut self, path: PathBuf) -> Task<Message> {
+        let Some(tab) = self.active_tab_id() else {
+            self.error = Some("Files open in place of a session's terminals: start a session first.".into());
+            return Task::none();
+        };
+        self.open_files_dirty = true;
+        let files = self.editors.entry(tab).or_default();
+        if let Some(doc) = files.open.iter().find(|d| d.path == path) {
+            let id = doc.id;
+            files.shown = Some(id);
+            // Why it stays as it is, if it does.
+            let stays = match &doc.kind {
+                DocKind::Markdown(_) => return Task::none(),
+                DocKind::Text(t) if t.modified() || t.saving => {
+                    Some("has changes that aren't saved: save it".to_owned())
+                }
+                DocKind::Terminal { name, .. } => Some(format!("is open in {name}: close it there")),
+                DocKind::Loading if self.finding_editors.contains_key(&id) => {
+                    Some("is opening in a terminal editor: close it there".to_owned())
+                }
+                // Being read, as text or formatted already: formatted once read.
+                DocKind::Loading => {
+                    self.format_when_read.insert(id);
+                    return Task::none();
+                }
+                _ => None,
+            };
+            let Some(why) = stays else { return self.show_formatted(id) };
+            let file = self.file_label(Some(tab), &path);
+            self.error = Some(format!("{file} {why} to read it formatted."));
+            return self.focus_active();
+        }
+        let id = self.new_doc_id();
+        let files = self.editors.entry(tab).or_default();
+        let before = files.shown.replace(id);
+        files.open.push(OpenFile { id, path: path.clone(), kind: DocKind::Loading });
+        self.shown_before.insert(id, before);
+        self.read_markdown(id, path, EditorMsg::MarkdownLoaded)
+    }
+
+    /// Shows an open Markdown file formatted in place of its text, which
+    /// has to be saved for that (a terminal editor's is its own business).
+    fn show_formatted(&mut self, id: DocId) -> Task<Message> {
+        let Some(doc) = self.doc_mut(id) else { return Task::none() };
+        match &doc.kind {
+            DocKind::Text(t) if !t.modified() && !t.saving => {}
+            DocKind::Restored(_) => {}
+            _ => return Task::none(),
+        }
+        doc.kind = DocKind::Loading;
+        let path = doc.path.clone();
+        self.open_files_dirty = true;
+        self.read_markdown(id, path, EditorMsg::MarkdownLoaded)
+    }
+
+    /// Follows a link clicked in a Markdown file shown formatted: a web page
+    /// opens in the browser, another Markdown file formatted, any other file
+    /// as files open, and a folder in the Files tab.
+    fn follow_markdown_link(&mut self, id: DocId, url: &str) -> Task<Message> {
+        let Some((_, doc)) = self.doc(id) else { return Task::none() };
+        // A file that isn't there says so as it is read, off this thread.
+        match markdown::link(&doc.path, url) {
+            markdown::Link::Web(url) => {
+                crate::reveal::open_link_in_background(url).map(|r| Message::Editor(EditorMsg::LinkOpened(r)))
+            }
+            markdown::Link::File(path) if markdown::is_markdown(&path) => self.open_formatted(path),
+            markdown::Link::File(path) => self.open_file(path),
+            markdown::Link::Folder(dir) => self.show_folder_in_files(dir),
+            markdown::Link::Nowhere => Task::none(),
+        }
     }
 
     /// Whether Neovim runs with Terminal Rooster's setup: as the settings
@@ -1120,10 +1242,11 @@ impl App {
         })
     }
 
-    /// Whether any open file is shown in the built-in editor or as a picture
-    /// (and so is compared with the disk now and then).
+    /// Whether any open file is shown in the built-in editor, as a picture
+    /// or formatted (and so is compared with the disk now and then).
     pub(crate) fn has_files_to_check(&self) -> bool {
-        self.editors.values().flat_map(|f| &f.open).any(|d| matches!(d.kind, DocKind::Text(_) | DocKind::Picture(_)))
+        let checked = |d: &&OpenFile| matches!(d.kind, DocKind::Text(_) | DocKind::Picture(_) | DocKind::Markdown(_));
+        self.editors.values().flat_map(|f| &f.open).any(|d| checked(&d))
     }
 
     /// Looks at every open file on disk, on a thread.
@@ -1141,6 +1264,7 @@ impl App {
             .filter_map(|(machine, d)| match &d.kind {
                 DocKind::Text(t) if !t.saving => Some((d.id, machine, d.path.clone(), t.disk)),
                 DocKind::Picture(p) => Some((d.id, machine, d.path.clone(), p.file.stamp)),
+                DocKind::Markdown(m) => Some((d.id, machine, d.path.clone(), m.file.stamp)),
                 _ => None,
             })
             .collect();
@@ -1180,6 +1304,7 @@ impl App {
             self.strip_menu = None;
         }
         self.go_to.remove(&id);
+        self.format_when_read.remove(&id);
         self.forget_find(id);
         let before = self.shown_before.remove(&id);
         if self.line_menu.as_ref().is_some_and(|m| m.place.doc == id) {
@@ -1387,7 +1512,9 @@ impl App {
                 // A file an agent asked for leaves the keyboard where the
                 // user has it: they may be typing.
                 let focus = if self.agent_asked_for(id) { Task::none() } else { self.focus_shown(id) };
-                Task::batch([focus, go, self.read_base(id), self.lsp_open(id)])
+                // Asked meanwhile to be read formatted.
+                let formatted = if self.format_when_read.remove(&id) { self.show_formatted(id) } else { Task::none() };
+                Task::batch([focus, go, self.read_base(id), self.lsp_open(id), formatted])
             }
             EditorMsg::Loaded(id, Err(e)) => {
                 let name = self.doc(id).map(|(tab, d)| self.file_label(Some(tab), &d.path));
@@ -1538,7 +1665,28 @@ impl App {
                 self.disk_polling = false;
                 let mut reload = Vec::new();
                 let mut reload_pictures = Vec::new();
+                let mut reload_markdown = Vec::new();
                 for (id, known, now) in checked {
+                    if let Some(m) = self.markdown_mut(id) {
+                        if m.file.stamp != known {
+                            continue;
+                        }
+                        match now {
+                            OnDisk::Same(stamp) => {
+                                m.file.stamp = stamp;
+                                m.deleted = false;
+                            }
+                            OnDisk::Changed(stamp) => {
+                                // Read once per change.
+                                m.file.stamp = stamp;
+                                m.deleted = false;
+                                reload_markdown.push(id);
+                            }
+                            OnDisk::Deleted => m.deleted = true,
+                            OnDisk::Unreadable => {}
+                        }
+                        continue;
+                    }
                     if let Some(p) = self.picture_mut(id) {
                         if p.file.stamp != known {
                             continue;
@@ -1583,7 +1731,12 @@ impl App {
                     .filter_map(|id| Some((id, self.doc(id)?.1.path.clone())))
                     .map(|(id, path)| self.read_picture_as(id, path, EditorMsg::PictureReloaded))
                     .collect();
-                Task::batch(reload.into_iter().map(|id| self.reload_doc(id)).chain(pictures))
+                let markdown: Vec<_> = reload_markdown
+                    .into_iter()
+                    .filter_map(|id| Some((id, self.doc(id)?.1.path.clone())))
+                    .map(|(id, path)| self.read_markdown(id, path, EditorMsg::MarkdownReloaded))
+                    .collect();
+                Task::batch(reload.into_iter().map(|id| self.reload_doc(id)).chain(pictures).chain(markdown))
             }
             EditorMsg::Reload(id) => {
                 self.dialog = None;
@@ -1657,6 +1810,53 @@ impl App {
             }
             EditorMsg::AsText(id) => self.show_as_text(id),
             EditorMsg::AsPicture(id) => self.show_as_picture(id),
+            EditorMsg::MarkdownLoaded(id, Ok(file)) => {
+                self.shown_before.remove(&id);
+                self.format_when_read.remove(&id);
+                // Formatted, it has no lines to go to.
+                self.go_to.remove(&id);
+                if let Some(doc) = self.doc_mut(id).filter(|d| matches!(d.kind, DocKind::Loading)) {
+                    doc.kind = DocKind::Markdown(Box::new(MarkdownDoc { file, deleted: false }));
+                    // Kept formatted across a restart, even if it was kept while being read.
+                    self.open_files_dirty = true;
+                }
+                Task::none()
+            }
+            EditorMsg::MarkdownLoaded(id, Err(e)) => {
+                self.format_when_read.remove(&id);
+                let Some((tab, doc)) = self.doc(id) else { return Task::none() };
+                let name = self.file_label(Some(tab), &doc.path);
+                // It was open before (as text, or before a restart): it
+                // stays, as text, which says for itself whether it can be read.
+                if !self.shown_before.contains_key(&id) {
+                    self.error = Some(format!("Can't read {name} formatted: {e}."));
+                    return self.open_as_text(id);
+                }
+                let why = format!("Can't open {name}: {e}.");
+                let refocus = self.on_screen(id) && !self.agent_asked_for(id);
+                self.close_doc(id);
+                self.tell_unopened(id, &why);
+                self.error = Some(why);
+                if refocus { self.focus_active() } else { Task::none() }
+            }
+            EditorMsg::MarkdownReloaded(id, result) => {
+                match (self.markdown_mut(id), result) {
+                    // Where it is scrolled to stays, so it can be read as it is written.
+                    (Some(m), Ok(file)) => m.file = file,
+                    // Likely read while still being written: the change that
+                    // finishes it is read too.
+                    (Some(_), Err(e)) => tracing::debug!("markdown not read again: {e}"),
+                    (None, _) => {}
+                }
+                Task::none()
+            }
+            EditorMsg::AsMarkdown(id) => self.show_formatted(id),
+            EditorMsg::MarkdownLink(id, url) => self.follow_markdown_link(id, &url),
+            EditorMsg::LinkOpened(Ok(())) => Task::none(),
+            EditorMsg::LinkOpened(Err(e)) => {
+                self.error = Some(format!("Could not open the link: {e}"));
+                Task::none()
+            }
             EditorMsg::LineNumbers(on) => {
                 self.prefs.line_numbers = on;
                 self.mark_prefs();
@@ -1963,6 +2163,145 @@ pub(crate) mod tests {
         assert_eq!(app.nvim_colors()(), CodeTheme::SolarizedLight.for_neovim(None));
         let _ = app.update(Message::NvimTheme(None));
         assert_eq!(app.prefs.nvim_theme, None);
+    }
+
+    #[test]
+    fn a_markdown_file_is_read_formatted_edited_as_text_and_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let readme = root.join("README.md");
+        std::fs::write(&readme, "# Title\n\nSee [the guide](docs/guide.md).\n").unwrap();
+        std::fs::write(root.join("docs/guide.md"), "# Guide\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let local = termroost_core::Machine::Local;
+        let read = |p: &Path| markdown::read(&termroost_core::Machine::Local, p);
+        let kind = |app: &App, id| match &app.doc(id).unwrap().1.kind {
+            DocKind::Loading => "loading",
+            DocKind::Markdown(_) => "formatted",
+            DocKind::Text(_) => "text",
+            _ => "other",
+        };
+        let blocks = |app: &App, id| match &app.doc(id).unwrap().1.kind {
+            DocKind::Markdown(m) => m.file.items.len(),
+            _ => panic!("not formatted"),
+        };
+
+        // From the file's menu; kept formatted across a restart.
+        let _ = app.update(Message::Files(FilesMsg::ReadFormatted(readme.clone())));
+        let id = app.session_files().unwrap().shown.unwrap();
+        assert_eq!(kind(&app, id), "loading");
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLoaded(id, read(&readme))));
+        assert_eq!((kind(&app, id), blocks(&app, id)), ("formatted", 2));
+        assert!(app.take_open_files_value().unwrap().contains(r#""markdown":true"#));
+        assert!(!app.shown_doc().unwrap().goes_to_lines());
+
+        // Edited as text, and read formatted again once saved.
+        let _ = app.update(Message::Editor(EditorMsg::AsText(id)));
+        assert_eq!(kind(&app, id), "loading");
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&local, &readme))));
+        assert_eq!(kind(&app, id), "text");
+        let _ = app.update(Message::Editor(EditorMsg::Action(id, Action::Edit(Edit::Insert('x')))));
+        let _ = app.update(Message::Editor(EditorMsg::AsMarkdown(id)));
+        let _ = app.update(Message::Files(FilesMsg::ReadFormatted(readme.clone())));
+        assert_eq!(kind(&app, id), "text", "its changes would not show");
+        assert!(app.error.take().is_some_and(|e| e.contains("save it")));
+        // The changes are let go: what is on disk again.
+        let _ = app.update(Message::Editor(EditorMsg::Reloaded(id, disk::read(&local, &readme))));
+        let _ = app.update(Message::Files(FilesMsg::ReadFormatted(readme.clone())));
+        assert_eq!(kind(&app, id), "loading");
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLoaded(id, read(&readme))));
+        assert_eq!(app.session_files().unwrap().open.len(), 1, "the same tab, not another");
+
+        // Written to on disk: read again; deleted: said so.
+        let DocKind::Markdown(m) = &app.doc(id).unwrap().1.kind else { panic!() };
+        let known = m.file.stamp;
+        std::fs::write(&readme, "# Title\n\nMore.\n\n- a\n- b\n").unwrap();
+        let now = disk::check(&local, &readme, &known);
+        let _ = app.update(Message::Editor(EditorMsg::DiskChecked(vec![(id, known, now)])));
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownReloaded(id, read(&readme))));
+        assert_eq!(blocks(&app, id), 3);
+        let DocKind::Markdown(m) = &app.doc(id).unwrap().1.kind else { panic!() };
+        let known = m.file.stamp;
+        std::fs::remove_file(&readme).unwrap();
+        let now = disk::check(&local, &readme, &known);
+        let _ = app.update(Message::Editor(EditorMsg::DiskChecked(vec![(id, known, now)])));
+        assert!(matches!(&app.doc(id).unwrap().1.kind, DocKind::Markdown(m) if m.deleted));
+
+        // Its links: within the page nowhere, to another Markdown file formatted.
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLink(id, "#title".into())));
+        assert_eq!(app.session_files().unwrap().shown, Some(id));
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLink(id, "docs/guide.md".into())));
+        let guide = app.session_files().unwrap().shown.unwrap();
+        assert_eq!(app.doc(guide).unwrap().1.path, root.join("docs/guide.md"));
+        assert_eq!(kind(&app, guide), "loading");
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLoaded(guide, Err("gone".into()))));
+        assert!(app.doc(guide).is_none(), "one that can't be read closes");
+        assert!(app.error.take().is_some_and(|e| e.contains("Can't open") && e.contains("gone")));
+    }
+
+    #[test]
+    fn reading_formatted_waits_for_a_file_being_read_and_never_loses_its_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(&root).unwrap();
+        let readme = root.join("README.md");
+        std::fs::write(&readme, "# Title\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let local = termroost_core::Machine::Local;
+        let kind = |app: &App, id| match &app.doc(id).map(|(_, d)| &d.kind) {
+            None => "closed",
+            Some(DocKind::Loading) => "loading",
+            Some(DocKind::Markdown(_)) => "formatted",
+            Some(DocKind::Text(_)) => "text",
+            Some(_) => "other",
+        };
+
+        // Asked while it is still being read as text, at a line: formatted
+        // once read, and the line forgotten.
+        let _ = app.open_file_at(readme.clone(), Some(3));
+        let id = app.session_files().unwrap().shown.unwrap();
+        let _ = app.update(Message::Files(FilesMsg::ReadFormatted(readme.clone())));
+        assert_eq!(kind(&app, id), "loading");
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&local, &readme))));
+        assert_eq!(kind(&app, id), "loading", "read again, formatted");
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLoaded(id, markdown::read(&local, &readme))));
+        assert_eq!(kind(&app, id), "formatted");
+        assert!(!app.go_to.contains_key(&id) && app.format_when_read.is_empty());
+
+        // Open as text, it can't be read formatted after all: it stays, as text.
+        let _ = app.update(Message::Editor(EditorMsg::AsText(id)));
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&local, &readme))));
+        let _ = app.update(Message::Editor(EditorMsg::AsMarkdown(id)));
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLoaded(id, Err("the host went away".into()))));
+        assert_eq!(kind(&app, id), "loading", "read as text again");
+        assert!(app.error.take().is_some_and(|e| e.contains("formatted") && e.contains("the host went away")));
+        let _ = app.update(Message::Editor(EditorMsg::Loaded(id, disk::read(&local, &readme))));
+        assert_eq!(kind(&app, id), "text");
+
+        // One opened to be read formatted that can't be read closes, as files do.
+        let _ = app.update(Message::Files(FilesMsg::ReadFormatted(root.join("gone.md"))));
+        let gone = app.session_files().unwrap().shown.unwrap();
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLoaded(gone, Err("not found".into()))));
+        assert_eq!(kind(&app, gone), "closed");
+        assert_eq!(app.session_files().unwrap().shown, Some(id), "what was shown before shows again");
+    }
+
+    #[test]
+    fn a_link_with_dots_shows_the_file_open_already() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("project");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        let readme = root.join("README.md");
+        std::fs::write(&readme, "# Title\n").unwrap();
+        std::fs::write(root.join("docs/guide.md"), "[back](../README.md)\n").unwrap();
+        let mut app = app_with_a_project(dir.path(), &root);
+        let readme_id = open(&mut app, &readme);
+        let _ = app.update(Message::Files(FilesMsg::ReadFormatted(root.join("docs/guide.md"))));
+        let guide = app.session_files().unwrap().shown.unwrap();
+        let _ = app.update(Message::Editor(EditorMsg::MarkdownLink(guide, "../README.md".into())));
+        assert_eq!(app.session_files().unwrap().shown, Some(readme_id));
+        assert_eq!(app.session_files().unwrap().open.len(), 2, "no second README");
     }
 
     /// Opens file `path` in the visible session, read as from the Files tab.

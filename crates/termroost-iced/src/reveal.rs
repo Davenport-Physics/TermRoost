@@ -1,4 +1,5 @@
-//! Showing a file or folder in the system's file manager.
+//! Showing a file or folder in the system's file manager, and opening a
+//! link in the browser.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -34,6 +35,46 @@ pub fn in_background(path: PathBuf, is_dir: bool) -> Task<Result<(), String>> {
     let (tx, rx) = async_channel::bounded(1);
     std::thread::spawn(move || {
         let _ = tx.send_blocking(reveal(&path, is_dir));
+    });
+    Task::perform(async move { rx.recv().await.unwrap_or(Ok(())) }, |r| r)
+}
+
+/// Opens `url`, a web page or a mail to write (`http`, `https` or `mailto`:
+/// the caller checks), in the program the system opens such links with.
+/// Waits for the launcher, so call it on a thread.
+pub fn open_link(url: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    let mut cmd = {
+        // Not through `cmd /c start`, which would read the link as a command line.
+        let mut cmd = Command::new("rundll32");
+        cmd.args(["url.dll,FileProtocolHandler", url]);
+        cmd
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut cmd = Command::new("open");
+        cmd.arg(url);
+        cmd
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(url);
+        cmd
+    };
+    match run(&mut cmd)? {
+        // rundll32's exit status says nothing.
+        _ if cfg!(windows) => Ok(()),
+        s if s.success() => Ok(()),
+        s => Err(format!("{} failed ({s})", cmd.get_program().to_string_lossy())),
+    }
+}
+
+/// [`open_link`] on a thread; the task ends with how it went.
+pub fn open_link_in_background(url: String) -> Task<Result<(), String>> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _ = tx.send_blocking(open_link(&url));
     });
     Task::perform(async move { rx.recv().await.unwrap_or(Ok(())) }, |r| r)
 }

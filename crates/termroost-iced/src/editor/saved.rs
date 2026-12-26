@@ -38,6 +38,9 @@ struct SavedFile {
     picture: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     media: bool,
+    /// It was shown formatted (a Markdown file is edited as text too).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    markdown: bool,
 }
 
 impl SavedFile {
@@ -48,6 +51,7 @@ impl SavedFile {
             DocKind::Terminal { .. } => OpenAs::Terminal,
             DocKind::Picture(_) => OpenAs::Picture,
             DocKind::Media(_) => OpenAs::Media,
+            DocKind::Markdown(_) => OpenAs::Markdown,
             DocKind::Restored(how) => how,
             // Still being read: a raster file can only be a picture.
             DocKind::Loading if picture::kind_of(&doc.path) == Some(picture::Kind::Raster) => OpenAs::Picture,
@@ -59,6 +63,7 @@ impl SavedFile {
             terminal: how == OpenAs::Terminal,
             picture: how == OpenAs::Picture,
             media: how == OpenAs::Media,
+            markdown: how == OpenAs::Markdown,
         }
     }
 
@@ -67,6 +72,7 @@ impl SavedFile {
             (true, _) => OpenAs::Terminal,
             (_, true) => OpenAs::Picture,
             _ if self.media => OpenAs::Media,
+            _ if self.markdown => OpenAs::Markdown,
             _ => OpenAs::Text,
         }
     }
@@ -186,6 +192,20 @@ mod tests {
         assert!(matches!(kinds[0], DocKind::Restored(Picture)));
         assert!(matches!(kinds[1], DocKind::Restored(Text)), "an SVG shown as text stays text");
         assert!(matches!(kinds[2], DocKind::Restored(Picture)), "a PNG still being read is a picture");
+    }
+
+    #[test]
+    fn markdown_read_formatted_comes_back_formatted() {
+        let editors =
+            BTreeMap::from([(TabId(1), files(&[("/w/README.md", OpenAs::Markdown), ("/w/NOTES.md", Text)], Some(0)))]);
+        let json = serde_json::to_string(&Saved::of(editors.iter(), |_| false)).unwrap();
+        let restored = restore_all(serde_json::from_str(&json).unwrap());
+        let kinds: Vec<_> = restored[0].1.open.iter().map(|d| &d.kind).collect();
+        assert!(matches!(kinds[0], DocKind::Restored(OpenAs::Markdown)));
+        assert!(matches!(kinds[1], DocKind::Restored(Text)), "one edited as text stays text");
+        // What an older version saved reads as before.
+        let old: Saved = serde_json::from_str(r#"{"1":{"files":[{"path":"/w/a.md","terminal":false}]}}"#).unwrap();
+        assert!(matches!(restore_all(old)[0].1.open[0].kind, DocKind::Restored(Text)));
     }
 
     #[test]

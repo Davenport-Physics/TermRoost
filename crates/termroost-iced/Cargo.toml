@@ -16,7 +16,7 @@ path = "src/main.rs"
 # Dictation: speech to text in terminals. The code map: a project drawn as
 # its parts and what uses what.
 termroost-core = { workspace = true, features = ["dictation", "code-map"] }
-iced = { workspace = true, features = ["selector"] }
+iced = { workspace = true, features = ["selector", "markdown"] }
 # Explicit video texture allocation with iced's image-without-codecs feature.
 iced_runtime = "0.14"
 rfd.workspace = true

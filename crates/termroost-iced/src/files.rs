@@ -193,6 +193,8 @@ pub enum FilesMsg {
     Toggle(PathBuf),
     /// Open a file in place of the terminals.
     Open(PathBuf),
+    /// Open a Markdown file formatted, to be read.
+    ReadFormatted(PathBuf),
     /// Folders of `host` (`None`: this computer) were read.
     Listed {
         host: Option<String>,
@@ -691,6 +693,10 @@ impl App {
                 }
                 opened
             }
+            FilesMsg::ReadFormatted(path) => {
+                self.files.menu = None;
+                Task::batch([self.open_formatted(path), self.focus_active()])
+            }
             FilesMsg::Poll => self.refresh_files(),
             FilesMsg::Menu(path) => {
                 self.files.menu = Some(Menu::Entry(path));
@@ -979,6 +985,23 @@ impl App {
         self.follow_moved_docs(from, to)
     }
 
+    /// Shows the Files tab with `dir` open in it (and the folders it is in),
+    /// if it is in the folder the tab shows.
+    pub(crate) fn show_folder_in_files(&mut self, dir: PathBuf) -> Task<Message> {
+        let Some(root) = self.files_root().filter(|root| dir.starts_with(root)) else {
+            self.error = Some(format!("The link leads to {}, outside the session's folder.", dir.display()));
+            return Task::none();
+        };
+        let mut open = dir.as_path();
+        while open != root {
+            self.files.expanded.insert(open.to_path_buf());
+            let Some(up) = open.parent() else { break };
+            open = up;
+        }
+        let read = self.read_dirs(shown_dirs(&root, &self.files));
+        Task::batch([Task::done(Message::ShowPanel(SideTab::Files)), read])
+    }
+
     /// Starts naming a new file, or a new `folder`, in `dir`.
     fn name_new(&mut self, dir: PathBuf, folder: bool) -> Task<Message> {
         self.files.menu = None;
@@ -1255,8 +1278,16 @@ fn file_menu<'a>(path: PathBuf, is_dir: bool, own: bool, link: bool, remote: boo
     // Between what makes something, what changes the entry, and the way out of the app.
     let rule = || container(ui::divider()).padding([4, 0]).into();
     let dir = if is_dir { path.clone() } else { path.parent().map_or_else(|| path.clone(), Path::to_path_buf) };
-    let mut items =
-        vec![item("New file", FilesMsg::NewFile(dir.clone())), item("New folder", FilesMsg::NewFolder(dir)), rule()];
+    let mut items = Vec::new();
+    // A Markdown file can be read as it is meant to look.
+    if own && !is_dir && crate::editor::is_markdown(&path) {
+        items.extend([item("Read formatted", FilesMsg::ReadFormatted(path.clone())), rule()]);
+    }
+    items.extend([
+        item("New file", FilesMsg::NewFile(dir.clone())),
+        item("New folder", FilesMsg::NewFolder(dir)),
+        rule(),
+    ]);
     if own {
         items.extend([
             item("Rename", FilesMsg::Rename { path: path.clone(), is_dir }),
@@ -1622,6 +1653,36 @@ mod tests {
         assert_eq!(lines("/r", &state), ["0:▾src", "1:lib.rs", "0:x.md"], "the folder's own is at the top");
         state.menu = Some(Menu::Space("/r/src".into()));
         assert_eq!(lines("/r", &state), ["0:▾src", "1:lib.rs", "0:x.md"], "at the pointer, not under src");
+    }
+
+    #[test]
+    fn a_markdown_file_can_be_read_formatted_from_its_menu() {
+        let offers = |path: &str, is_dir: bool, own: bool| {
+            let menu = file_menu(PathBuf::from(path), is_dir, own, false, false);
+            crate::connections::tests::simulator_of(menu).find("Read formatted").is_ok()
+        };
+        assert!(offers("/r/README.md", false, true));
+        assert!(offers("/r/docs/Guide.MARKDOWN", false, true));
+        assert!(!offers("/r/src/lib.rs", false, true), "not other files");
+        assert!(!offers("/r/notes.md", true, true), "not a folder named like one");
+        assert!(!offers("/r/README.md", false, false), "not the menu of empty space");
+    }
+
+    #[test]
+    fn a_link_to_a_folder_opens_it_in_the_files_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir_all(project.join("crates/core")).unwrap();
+        let mut app = crate::editor::tests::app_with_a_project(dir.path(), &project);
+        let _ = app.update(Message::ShowPanel(SideTab::Files));
+        let _ = app.show_folder_in_files(project.join("crates/core"));
+        assert!(
+            app.files.expanded.contains(&project.join("crates"))
+                && app.files.expanded.contains(&project.join("crates/core"))
+        );
+        assert!(app.error.is_none());
+        let _ = app.show_folder_in_files(dir.path().join("elsewhere"));
+        assert!(app.error.take().is_some_and(|e| e.contains("outside")));
     }
 
     #[test]

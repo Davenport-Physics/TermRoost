@@ -901,6 +901,9 @@ pub struct App {
     /// The files a terminal editor is being looked for to open: where each
     /// is, and its session's folder, as it was asked for.
     pub(crate) finding_editors: HashMap<DocId, (PathBuf, PathBuf)>,
+    /// Files asked to be read formatted while being read as text: they
+    /// are, once read.
+    pub(crate) format_when_read: HashSet<DocId>,
     /// The agents to start of which it isn't known yet whether they are
     /// installed, by terminal: which request, and how much the terminal was
     /// used by then (see `TerminalHandle::uses`).
@@ -1127,6 +1130,7 @@ impl App {
             go_to: HashMap::new(),
             shown_before: HashMap::new(),
             finding_editors: HashMap::new(),
+            format_when_read: HashSet::new(),
             agent_checks: HashMap::new(),
             agents_asked: 0,
             usages: HashMap::new(),

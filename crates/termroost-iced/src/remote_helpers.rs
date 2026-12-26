@@ -121,17 +121,11 @@ impl App {
 
     /// Runs `command` in `dir`, in a terminal that gets the keyboard.
     fn run_build(&mut self, command: ShellCommand, dir: &Path) -> Task<Message> {
-        match self.core.open_program_terminal(dir, command, Vec::new(), GridSize::default()) {
-            Ok(terminal) => {
-                let id = terminal_view::widget_id(terminal.pane());
-                self.helpers.build = Build::Running(terminal);
-                operation::focus(id)
-            }
-            Err(e) => {
-                self.helpers.build = Build::Failed(format!("Can't run cargo: {e}"), None);
-                Task::none()
-            }
-        }
+        // One that can't start says why in its terminal, and ends (see `build_exited`).
+        let terminal = self.core.open_program_terminal(dir, command, Vec::new(), GridSize::default());
+        let id = terminal_view::widget_id(terminal.pane());
+        self.helpers.build = Build::Running(terminal);
+        operation::focus(id)
     }
 
     /// Lets go of the last build, and its terminal.
@@ -358,7 +352,10 @@ mod tests {
 
         let missing = ShellCommand { program: "no-such-program-here".into(), args: Vec::new() };
         let _ = app.run_build(missing, dir.path());
-        assert!(matches!(&app.helpers.build, Build::Failed(why, None) if why.starts_with("Can't run cargo")));
+        // It starts in the background: its terminal says why it couldn't.
+        wait_until(&mut app, |app| !app.helpers.is_building());
+        assert!(matches!(&app.helpers.build, Build::Failed(why, Some(_)) if why == "The build failed."));
+        assert!(says(&app, "failed to start no-such-program-here"));
     }
 
     #[test]

@@ -378,8 +378,18 @@ impl Server {
             while let Ok(call) = calls.recv_blocking() {
                 let id = next.fetch_add(1, Ordering::Relaxed) as u64;
                 let passed = wire::McpCall { id, tool: call.tool.clone(), ancestors: call.ancestors.clone() };
+                let asks_guidance = call.tool == crate::mcp::Tool::Guidance;
                 server.calls.lock().unwrap().insert(id, call);
                 server.send_json(wire::MCP_CALL, &passed);
+                // An app older than it can't read that, and says nothing; the
+                // agent's server gives up on it, and so does this.
+                if asks_guidance {
+                    let server = server.clone();
+                    std::thread::spawn(move || {
+                        std::thread::sleep(crate::mcp::guidance::WAIT);
+                        server.calls.lock().unwrap().remove(&id);
+                    });
+                }
             }
         });
         Some(listener)

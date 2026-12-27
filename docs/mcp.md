@@ -14,7 +14,25 @@ The server is **off by default**. While it is off, agents can't reach the app.
 
    Any other agent that runs stdio MCP servers can start `terminalrooster mcp` the same way.
 
+3. Optionally, switch on **Agents use it on their own** (see [below](#agents-using-it-on-their-own)).
+
    On Windows the commands point at a copy, `terminalrooster-mcp.exe` in the data folder's `mcp` folder, which Terminal Rooster refreshes after it is updated or rebuilt. Agents keep their MCP server running while they run, and Windows can't replace a running program, so a server started from `terminalrooster.exe` itself would block updating it.
+
+## Agents using it on their own
+
+When an agent starts, the MCP server tells it what Terminal Rooster is and what each tool is for. By default that is all, so agents use the tools when you ask them to.
+
+With **Settings → Integrations → Agents use it on their own** switched on, agents are also told when to use the tools without being asked, and to say briefly what they did:
+
+- open the place in a file they are telling you about, such as a bug or the change to look at, with `open_file`;
+- open a session for each sub-agent they start in a git worktree, with `open_worktree_session`;
+- remove a worktree whose branch they merged, unless you want it kept, with `remove_worktree`;
+- add a task for something you ask to be reminded of, or for work outside the task at hand, with `add_task`;
+- show you on the code map where something happens when you ask how it works, with `show_on_code_map`;
+- add connections the code doesn't show to the code map, with `link_code`;
+- check what uses a function before changing it, with `read_code_map`.
+
+This goes into the MCP server's instructions and into the descriptions of those tools, for agents that don't read the instructions. Agents hear it when they start, so a change reaches agents started after it. An agent started while Terminal Rooster isn't running, or while its MCP server is off, gets the default.
 
 ## Tools
 

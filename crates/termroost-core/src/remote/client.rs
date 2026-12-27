@@ -621,7 +621,19 @@ impl Conn {
                     }
                 }
                 wire::MCP_CALL => {
-                    let Ok(call) = proto::parse::<wire::McpCall>(&frame.payload) else { continue };
+                    let call = match proto::parse::<wire::McpCall>(&frame.payload) {
+                        Ok(call) => call,
+                        // A tool of a newer helper: answered, so that it
+                        // doesn't wait for ever.
+                        Err(e) => {
+                            if let Ok(wire::McpCallId { id }) = proto::parse(&frame.payload) {
+                                tracing::warn!(error = %e, "a call from the host's helper that isn't known here");
+                                let result = crate::mcp::ToolResult::error(wire::UNKNOWN_CALL);
+                                let _ = self.send_json(wire::MCP_RESULT, &wire::McpResult { id, result });
+                            }
+                            continue;
+                        }
+                    };
                     let conn = self.clone();
                     // On a thread: removing a worktree takes a while.
                     std::thread::spawn(move || {

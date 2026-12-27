@@ -980,6 +980,15 @@ impl App {
             col = col.push(ui::note_text(Tone::Danger, e));
         }
         if on {
+            let help = "Agents are told when to use these on their own, as they work: to show you the file they \
+                        talk about, follow their sub-agents, remove a worktree they merged, note follow-ups as \
+                        tasks. Off, they use them when you ask. For agents started after it is changed.";
+            let switch = ui::switch(self.prefs.mcp_instructive).on_toggle(|on| Message::Mcp(McpMsg::Instructive(on)));
+            col = col.push(
+                row![container(about("Agents use it on their own", Some(help.to_owned()))).width(Length::Fill), switch]
+                    .spacing(24)
+                    .align_y(Alignment::Center),
+            );
             let exe = self.mcp_exe.as_ref().map_or_else(|| "terminalrooster".to_owned(), |p| p.display().to_string());
             let commands = [
                 ("Claude Code", format!("claude mcp add --scope user terminalrooster -- \"{exe}\" mcp")),

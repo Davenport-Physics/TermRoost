@@ -23,6 +23,7 @@
 //! terminals, and passes each call over the connection to the app (see
 //! [`deliver`]), which hears which host it came from ([`Call::host`]).
 
+pub(crate) mod guidance;
 mod stdio;
 pub mod tools;
 
@@ -36,6 +37,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::host::proto::{new_token, token_matches};
+pub use guidance::Guidance;
 pub use stdio::serve_stdio;
 pub use tools::{BranchChoice, Stop, Tool};
 
@@ -228,17 +230,19 @@ fn handle(conn: TcpStream, token: &str, calls: &async_channel::Sender<Call>) -> 
     (&conn).write_all(&out)
 }
 
-/// Makes the call in the app of `data_dir`, and waits for the answer.
-fn call_app(data_dir: Option<&Path>, tool: Tool, ancestors: Vec<u32>) -> ToolResult {
+/// Makes the call in the app of `data_dir`, and waits for the answer, or
+/// for `wait` if given.
+fn call_app(data_dir: Option<&Path>, tool: Tool, ancestors: Vec<u32>, wait: Option<Duration>) -> ToolResult {
     let Some(info) = data_dir.and_then(|d| read_info(&info_file(d))) else { return ToolResult::error(OFF) };
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, info.port));
     // A file left by an app that crashed names a port nobody listens on.
     let Ok(conn) = TcpStream::connect_timeout(&addr, Duration::from_secs(5)) else { return ToolResult::error(OFF) };
     let ask = || -> io::Result<ToolResult> {
+        conn.set_read_timeout(wait)?;
         let mut req = serde_json::to_vec(&Request { token: info.token, tool, ancestors })?;
         req.push(b'\n');
         (&conn).write_all(&req)?;
-        // No timeout: removing a worktree waits for git.
+        // Otherwise no timeout: removing a worktree waits for git.
         let mut line = String::new();
         BufReader::new((&conn).take(MAX_LINE)).read_line(&mut line)?;
         if line.is_empty() {
@@ -331,7 +335,7 @@ mod tests {
         assert!(dir.path().join("mcp.json").is_file());
 
         let data = dir.path().to_path_buf();
-        let calling = std::thread::spawn(move || call_app(Some(&data), Tool::ListSessions, vec![42, 7]));
+        let calling = std::thread::spawn(move || call_app(Some(&data), Tool::ListSessions, vec![42, 7], None));
         let call = calls.recv_blocking().unwrap();
         assert_eq!((&call.tool, &call.ancestors[..]), (&Tool::ListSessions, &[42, 7][..]));
         call.answer(ToolResult::ok("two sessions"));
@@ -340,14 +344,14 @@ mod tests {
         // Dropped unanswered.
         let data = dir.path().to_path_buf();
         let calling =
-            std::thread::spawn(move || call_app(Some(&data), Tool::CloseSession { session: TabId(3) }, vec![]));
+            std::thread::spawn(move || call_app(Some(&data), Tool::CloseSession { session: TabId(3) }, vec![], None));
         drop(calls.recv_blocking().unwrap());
         assert_eq!(calling.join().unwrap(), ToolResult::error("Terminal Rooster did not do it."));
 
         // Off.
         drop(listener);
         assert!(!dir.path().join("mcp.json").exists());
-        assert_eq!(call_app(Some(dir.path()), Tool::ListSessions, vec![]), ToolResult::error(OFF));
+        assert_eq!(call_app(Some(dir.path()), Tool::ListSessions, vec![], None), ToolResult::error(OFF));
     }
 
     #[test]
@@ -403,9 +407,21 @@ mod tests {
         let mut info = read_info(&path).unwrap();
         info.token = new_token();
         write_info(&path, &info).unwrap();
-        let result = call_app(Some(dir.path()), Tool::ListSessions, vec![]);
+        let result = call_app(Some(dir.path()), Tool::ListSessions, vec![], None);
         assert!(result.is_error && result.text.starts_with("Could not reach Terminal Rooster"), "{result:?}");
         assert!(calls.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_app_that_doesnt_answer_in_time_is_given_up_on() {
+        let dir = tempfile::tempdir().unwrap();
+        // It takes the call, and says nothing (an older app, on a host).
+        let (_listener, calls) = Listener::start(dir.path()).unwrap();
+        let wait = Some(Duration::from_millis(200));
+        let result = call_app(Some(dir.path()), Tool::Guidance, vec![], wait);
+        assert!(result.is_error, "{result:?}");
+        assert_eq!(Guidance::of_answer(&result), Guidance::Plain);
+        assert_eq!(calls.try_recv().map(|c| c.tool).ok(), Some(Tool::Guidance));
     }
 
     #[test]
@@ -414,7 +430,7 @@ mod tests {
         // Nobody listens on a port just let go of.
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         write_info(&info_file(dir.path()), &Info { pid: 1, port, token: new_token() }).unwrap();
-        assert_eq!(call_app(Some(dir.path()), Tool::ListSessions, vec![]), ToolResult::error(OFF));
-        assert_eq!(call_app(None, Tool::ListSessions, vec![]), ToolResult::error(OFF));
+        assert_eq!(call_app(Some(dir.path()), Tool::ListSessions, vec![], None), ToolResult::error(OFF));
+        assert_eq!(call_app(None, Tool::ListSessions, vec![], None), ToolResult::error(OFF));
     }
 }

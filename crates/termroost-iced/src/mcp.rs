@@ -15,7 +15,7 @@ use termroost_core::code_map::said;
 use termroost_core::detect;
 use termroost_core::files::FsError;
 use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
-use termroost_core::mcp::{BranchChoice, Call, Listener, Tool, ToolResult};
+use termroost_core::mcp::{BranchChoice, Call, Guidance, Listener, Tool, ToolResult};
 use termroost_core::{AppState, Command, Machine, Outcome, PaneId, ProjectId, Tab, TabId};
 
 use crate::app::{App, Message};
@@ -57,6 +57,8 @@ impl McpServer {
 pub enum McpMsg {
     /// Settings: the MCP server is on.
     Enable(bool),
+    /// Settings: agents are told to use the tools on their own.
+    Instructive(bool),
     /// An agent calls a tool.
     Call(Call),
     /// A worktree an agent asked to remove, as looked over on a thread
@@ -144,7 +146,12 @@ impl App {
                 self.mark_prefs();
                 self.start_mcp();
             }
+            McpMsg::Instructive(on) => {
+                self.prefs.mcp_instructive = on;
+                self.mark_prefs();
+            }
             McpMsg::Call(call) => match call.tool.clone() {
+                Tool::Guidance => call.answer(Guidance::new(self.prefs.mcp_instructive).answer()),
                 Tool::ListSessions => call.answer(self.list_sessions(&call.ancestors, call.host.as_deref())),
                 Tool::CloseSession { session } => return self.agent_closes(&call, session),
                 Tool::OpenWorktreeSession { path, title, project } => {
@@ -1335,6 +1342,17 @@ mod tests {
 
     fn add_task(title: &str, project: Option<ProjectId>) -> Tool {
         Tool::AddTask { title: title.into(), project }
+    }
+
+    #[test]
+    fn agents_are_told_to_use_the_tools_on_their_own_once_the_user_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, _) = app_with(dir.path(), &["a"]);
+        assert!(!app.prefs.mcp_instructive, "off at first");
+        assert_eq!(calls(&mut app, Tool::Guidance, &[]), Guidance::Plain.answer());
+        let _ = app.update(Message::Mcp(McpMsg::Instructive(true)));
+        assert!(app.prefs.mcp_instructive);
+        assert_eq!(calls(&mut app, Tool::Guidance, &[]), Guidance::Instructive.answer());
     }
 
     #[test]

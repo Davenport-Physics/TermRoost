@@ -170,6 +170,9 @@ pub struct Prefs {
     pub dictation_enter: bool,
     /// Coding agents act on the app through its MCP server (see `mcp`).
     pub mcp_server: bool,
+    /// Agents are told when to use the MCP server's tools without being
+    /// asked (see `termroost_core::mcp::Guidance`).
+    pub mcp_instructive: bool,
     /// The bar over the terminals says how busy the session's computer is
     /// (see `meter`).
     pub show_meter: bool,
@@ -236,6 +239,7 @@ impl Default for Prefs {
             dictation_stop_after_ms: Some(2000),
             dictation_enter: true,
             mcp_server: false,
+            mcp_instructive: false,
             show_meter: false,
             show_recent: false,
             recent_projects: Vec::new(),

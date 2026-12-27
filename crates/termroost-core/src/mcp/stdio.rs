@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{Map, Value, json};
 
+use super::guidance::{self, Guidance};
 use super::tools::{self, ParseError};
 use super::{Tool, ToolResult, call_app};
 
@@ -21,18 +22,6 @@ const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
-
-/// Told to the agent once, when it connects.
-const INSTRUCTIONS: &str = "Terminal Rooster is the app whose terminals you may be running in. It groups \
-                            terminals into sessions, each working in one folder of a project; a git worktree's \
-                            sessions work in its folder. Remove a worktree with remove_worktree rather than with \
-                            git, so its sessions close with it. It has an editor too: open_file shows the user \
-                            a file there. Each project has a task list the user keeps: add_task adds to it. \
-                            It draws a map of a project's code too, which the user may know better than the \
-                            code itself: show_on_code_map shows them where something happens, step by step, \
-                            when they ask where something is or how it works. search_code_map finds things on \
-                            it, read_code_map says what uses something, and link_code adds a connection that \
-                            the code itself doesn't show, such as an HTTP request and its handler.";
 
 /// Serves MCP on standard input and output until input ends (the agent
 /// is done, or gone), passing tool calls to the app of `data_dir`. Returns
@@ -50,12 +39,22 @@ pub fn serve_stdio(data_dir: Option<PathBuf>) -> i32 {
     let out = Arc::new(Mutex::new(io::stdout()));
     let data_dir = Arc::new(data_dir);
     let ancestors: Arc<OnceLock<Vec<u32>>> = Arc::new(OnceLock::new());
+    // Asked of the app once, when the agent first needs it.
+    let mut told = None;
+    let mut guidance = || {
+        *told.get_or_insert_with(|| {
+            let said = call_app((*data_dir).as_deref(), Tool::Guidance, Vec::new(), Some(guidance::WAIT));
+            let guidance = Guidance::of_answer(&said);
+            tracing::info!(?guidance, "agent told");
+            guidance
+        })
+    };
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        match answer(&line) {
+        match answer(&line, &mut guidance) {
             Answer::Now(Some(reply)) => send(&out, &reply),
             Answer::Now(None) => {}
             // Calls run beside each other, and may take a while; meanwhile
@@ -64,7 +63,7 @@ pub fn serve_stdio(data_dir: Option<PathBuf>) -> i32 {
                 let (out, data_dir, ancestors) = (out.clone(), data_dir.clone(), ancestors.clone());
                 std::thread::spawn(move || {
                     let ancestors = ancestors.get_or_init(|| crate::detect::ancestors(std::process::id())).clone();
-                    let result = call_app((*data_dir).as_deref(), tool, ancestors);
+                    let result = call_app((*data_dir).as_deref(), tool, ancestors, None);
                     send(&out, &tool_result(id, &result));
                 });
             }
@@ -94,8 +93,9 @@ enum Answer {
     Call(Value, Tool),
 }
 
-/// What to do about one line from the agent.
-fn answer(line: &str) -> Answer {
+/// What to do about one line from the agent. `guidance`: what to tell it
+/// about Terminal Rooster.
+fn answer(line: &str, guidance: &mut impl FnMut() -> Guidance) -> Answer {
     // Some writers (.NET's) start the stream with a byte order mark.
     let msg: Value = match serde_json::from_str(line.trim_start_matches('\u{feff}')) {
         Ok(msg) => msg,
@@ -113,9 +113,9 @@ fn answer(line: &str) -> Answer {
     let id = id.clone();
     let params = msg.get("params").and_then(Value::as_object);
     Answer::Now(Some(match method {
-        "initialize" => result(id, initialize(params)),
+        "initialize" => result(id, initialize(params, guidance())),
         "ping" => result(id, json!({})),
-        "tools/list" => result(id, json!({ "tools": tools::list() })),
+        "tools/list" => result(id, json!({ "tools": guidance().tools() })),
         "tools/call" => {
             let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
                 return Answer::Now(Some(error(id, INVALID_PARAMS, "Invalid params: no tool name".to_owned())));
@@ -141,7 +141,7 @@ fn answer(line: &str) -> Answer {
     }))
 }
 
-fn initialize(params: Option<&Map<String, Value>>) -> Value {
+fn initialize(params: Option<&Map<String, Value>>, guidance: Guidance) -> Value {
     let asked = params.and_then(|p| p.get("protocolVersion")).and_then(Value::as_str);
     // The one asked for if it is spoken here, else the newest.
     let version = asked.and_then(|v| VERSIONS.into_iter().find(|s| *s == v)).unwrap_or(VERSIONS[0]);
@@ -153,7 +153,7 @@ fn initialize(params: Option<&Map<String, Value>>) -> Value {
             "title": "Terminal Rooster",
             "version": env!("CARGO_PKG_VERSION"),
         },
-        "instructions": INSTRUCTIONS,
+        "instructions": guidance.instructions(),
     })
 }
 
@@ -174,8 +174,12 @@ mod tests {
     use super::*;
     use crate::model::TabId;
 
+    fn plain(line: &str) -> Answer {
+        answer(line, &mut || Guidance::Plain)
+    }
+
     fn now(line: &str) -> Value {
-        match answer(line) {
+        match plain(line) {
             Answer::Now(Some(v)) => v,
             other => panic!("{other:?}"),
         }
@@ -197,9 +201,28 @@ mod tests {
             now(r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2031-01-01"}}"#);
         assert_eq!((&reply["id"], &reply["result"]["protocolVersion"]), (&json!("a"), &json!(VERSIONS[0])));
 
-        assert_eq!(answer(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), Answer::Now(None));
+        assert_eq!(plain(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), Answer::Now(None));
         assert_eq!(now(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#)["result"], json!({}));
         assert_eq!(now("\u{feff}{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")["id"], 3);
+    }
+
+    #[test]
+    fn agents_are_told_as_the_user_chose() {
+        let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#;
+        let list = r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#;
+        let mut instructive = || Guidance::Instructive;
+        let told = |a: Answer| match a {
+            Answer::Now(Some(v)) => v,
+            other => panic!("{other:?}"),
+        };
+        let reply = told(answer(init, &mut instructive));
+        assert_eq!(reply["result"]["instructions"], Guidance::Instructive.instructions());
+        let reply = told(answer(list, &mut instructive));
+        assert_eq!(reply["result"]["tools"], Guidance::Instructive.tools());
+        assert_eq!(now(init)["result"]["instructions"], Guidance::Plain.instructions());
+        // No one but the server asks the app which.
+        let reply = now(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"guidance"}}"#);
+        assert_eq!(reply["error"]["code"], INVALID_PARAMS);
     }
 
     #[test]
@@ -213,17 +236,17 @@ mod tests {
         let reply = now(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
         assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(13));
         assert_eq!(
-            answer(
+            plain(
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"close_session","arguments":{"session":9}}}"#
             ),
             Answer::Call(json!(4), Tool::CloseSession { session: TabId(9) })
         );
         assert_eq!(
-            answer(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_sessions"}}"#),
+            plain(r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"list_sessions"}}"#),
             Answer::Call(json!(5), Tool::ListSessions)
         );
         assert_eq!(
-            answer(
+            plain(
                 r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"add_task","arguments":{"title":"Fix the build"}}}"#
             ),
             Answer::Call(json!(6), Tool::AddTask { title: "Fix the build".into(), project: None })
@@ -247,7 +270,7 @@ mod tests {
         assert_eq!(now("{not json")["error"]["code"], PARSE_ERROR);
         assert_eq!(now(r#"[{"jsonrpc":"2.0","id":9,"method":"ping"}]"#)["error"]["code"], INVALID_REQUEST);
         // A response to nothing it asked.
-        assert_eq!(answer(r#"{"jsonrpc":"2.0","id":10,"result":{}}"#), Answer::Now(None));
+        assert_eq!(plain(r#"{"jsonrpc":"2.0","id":10,"result":{}}"#), Answer::Now(None));
     }
 
     #[test]

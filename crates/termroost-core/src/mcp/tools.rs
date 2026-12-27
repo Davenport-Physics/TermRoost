@@ -117,6 +117,10 @@ pub enum Tool {
         /// A file or folder of the project.
         path: PathBuf,
     },
+    /// Not an agent's: the MCP server asks which [`super::Guidance`] the
+    /// user chose, as an agent connects. It isn't listed, and no tool's
+    /// name reads as it.
+    Guidance,
 }
 
 impl Tool {
@@ -185,15 +189,15 @@ impl BranchChoice {
 
 const LIST_SESSIONS: &str = "list_sessions";
 const CLOSE_SESSION: &str = "close_session";
-const OPEN_WORKTREE_SESSION: &str = "open_worktree_session";
-const REMOVE_WORKTREE: &str = "remove_worktree";
-const OPEN_FILE: &str = "open_file";
+pub(super) const OPEN_WORKTREE_SESSION: &str = "open_worktree_session";
+pub(super) const REMOVE_WORKTREE: &str = "remove_worktree";
+pub(super) const OPEN_FILE: &str = "open_file";
 const LIST_PROJECTS: &str = "list_projects";
-const ADD_TASK: &str = "add_task";
-const READ_CODE_MAP: &str = "read_code_map";
+pub(super) const ADD_TASK: &str = "add_task";
+pub(super) const READ_CODE_MAP: &str = "read_code_map";
 const SEARCH_CODE_MAP: &str = "search_code_map";
-const SHOW_ON_CODE_MAP: &str = "show_on_code_map";
-const LINK_CODE: &str = "link_code";
+pub(super) const SHOW_ON_CODE_MAP: &str = "show_on_code_map";
+pub(super) const LINK_CODE: &str = "link_code";
 const UNLINK_CODE: &str = "unlink_code";
 const LIST_CODE_LINKS: &str = "list_code_links";
 

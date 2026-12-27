@@ -810,6 +810,10 @@ fn an_agent_on_the_host_calls_terminalroosters_tools() {
     assert!(server.is_file(), "{}", server.display());
 
     let answering = std::thread::spawn(move || {
+        // As it starts, the server there asks what to tell the agent.
+        let asked = calls.recv_blocking().unwrap();
+        assert_eq!((&asked.tool, asked.host.as_deref()), (&mcp::Tool::Guidance, Some(HOST)));
+        asked.answer(mcp::Guidance::Instructive.answer());
         let call = calls.recv_blocking().unwrap();
         let (tool, host, ancestors) = (call.tool.clone(), call.host.clone(), call.ancestors.clone());
         call.answer(mcp::ToolResult::ok("two sessions, said the app"));
@@ -829,11 +833,10 @@ fn an_agent_on_the_host_calls_terminalroosters_tools() {
     let call = r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_sessions","arguments":{}}}"#;
     writeln!(stdin, "{init}\n{call}").unwrap();
     stdin.flush().unwrap();
-    let answer = BufReader::new(agent.stdout.take().unwrap())
-        .lines()
-        .map_while(|line| line.ok())
-        .find(|line| line.contains("\"id\":2"))
-        .expect("the call is answered");
+    let mut lines = BufReader::new(agent.stdout.take().unwrap()).lines().map_while(|line| line.ok());
+    let started = lines.find(|line| line.contains("\"id\":1")).expect("it starts");
+    assert!(started.contains("on your own"), "told as the app says: {started}");
+    let answer = lines.find(|line| line.contains("\"id\":2")).expect("the call is answered");
     assert!(answer.contains("two sessions, said the app"), "{answer}");
     drop(stdin);
     let _ = agent.wait();

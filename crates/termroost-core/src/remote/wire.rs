@@ -28,7 +28,7 @@ pub(crate) const MAX_RESPONSE: usize = 48 << 20;
 /// remote helper is copied from this one), so this only guards against an
 /// old helper found on the host, or left here by an earlier build (see
 /// [`SPEAKS`]).
-pub(crate) const VERSION: u32 = 8;
+pub(crate) const VERSION: u32 = 9;
 
 /// Says in the helper's file which [`VERSION`] it speaks, so that one built
 /// from other sources than this program is known without running it (it may
@@ -160,6 +160,16 @@ pub(crate) struct McpCall {
     /// The agent's MCP server and the processes above it there.
     pub ancestors: Vec<u32>,
 }
+
+/// An [`McpCall`] whose tool isn't known (one of a newer helper): its id.
+#[derive(Debug, Deserialize)]
+pub(crate) struct McpCallId {
+    pub id: u64,
+}
+
+/// What an [`McpCall`] whose tool isn't known comes to.
+pub(crate) const UNKNOWN_CALL: &str =
+    "Terminal Rooster doesn't know this tool: it is older than its helper on this computer. Update Terminal Rooster.";
 
 /// What an [`McpCall`] came to.
 #[derive(Debug, Serialize, Deserialize)]
@@ -519,6 +529,13 @@ pub(crate) fn split_channel(payload: &[u8]) -> Option<(u32, &[u8])> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_call_of_a_tool_not_known_here_still_has_its_id() {
+        let newer = br#"{"id":7,"tool":"from_a_newer_helper","ancestors":[1]}"#;
+        assert!(serde_json::from_slice::<McpCall>(newer).is_err());
+        assert_eq!(serde_json::from_slice::<McpCallId>(newer).unwrap().id, 7);
+    }
 
     #[test]
     fn bytes_go_as_base64() {

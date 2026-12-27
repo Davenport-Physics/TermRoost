@@ -93,6 +93,13 @@ impl<M: Clone> TerminalView<M> {
     }
 
     /// Takes key presses: it has the keyboard and is the focused pane of the visible session.
+    /// Where the button that scrolls down to the latest is, while it shows:
+    /// in a terminal following sub-agents, scrolled up.
+    fn latest_button(&self, bounds: Rectangle, m: &Metrics) -> Option<Rectangle> {
+        let scrolled_up = self.handle.with_content(|c| c.display_offset > 0);
+        (scrolled_up && self.handle.following().is_some()).then(|| latest_bounds(bounds, m))
+    }
+
     fn has_keyboard(&self) -> bool {
         self.active && self.focus.has(self.handle.pane())
     }
@@ -369,6 +376,13 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
                     self.focus.release(handle.pane());
                     return;
                 };
+                // Down to the latest, in a terminal following sub-agents.
+                if *button == mouse::Button::Left && self.latest_button(bounds, &m).is_some_and(|b| cursor.is_over(b)) {
+                    handle.scroll_to_bottom();
+                    shell.capture_event();
+                    shell.request_redraw();
+                    return;
+                }
                 self.focus.take(handle.pane());
                 if !self.active {
                     shell.publish(self.on_focus.clone());
@@ -461,13 +475,17 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
 
     fn mouse_interaction(
         &self,
-        _tree: &widget::Tree,
+        tree: &widget::Tree,
         layout: Layout<'_>,
         cursor: mouse::Cursor,
         _viewport: &Rectangle,
         _renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) && !self.handle.wants_mouse() {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_ref::<State>();
+        if self.latest_button(bounds, &self.metrics(state)).is_some_and(|b| cursor.is_over(b)) {
+            mouse::Interaction::Pointer
+        } else if cursor.is_over(bounds) && !self.handle.wants_mouse() {
             mouse::Interaction::Text
         } else {
             mouse::Interaction::None
@@ -495,21 +513,32 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
             renderer.with_layer(bounds, |r| draw_cells(r, c, &m, bounds, focused));
         });
 
-        let bar = |msg: String, back: Color, ink: Color, renderer: &mut iced::Renderer| {
-            let h = m.cell_h + 8.0;
-            let bar = Rectangle { x: bounds.x, y: bounds.y + bounds.height - h, width: bounds.width, height: h };
+        // `beside`: what the bar's right end has, which its text stops short of.
+        let bar = |msg: String, back: Color, ink: Color, beside: Option<Rectangle>, renderer: &mut iced::Renderer| {
+            let bar = bar_bounds(bounds, &m);
             renderer.fill_quad(Quad { bounds: bar, ..Quad::default() }, back);
+            let room = Rectangle { width: bar.width - beside.map_or(0.0, |b| b.width), ..bar };
             renderer.fill_text(
-                text_run(msg, &m, bar.width, Font { weight: Weight::Bold, ..MONO }),
+                text_run(msg, &m, room.width, Font { weight: Weight::Bold, ..MONO }),
                 Point::new(bar.x + 8.0, bar.y + 4.0),
                 ink,
-                bar,
+                room,
             );
         };
         if let Some(shown) = self.handle.following() {
             let msg = format!("{} · press Enter for a shell", core::follow::summary(&shown));
             let (back, ink) = self.handle.with_content(|c| (color(c.selection_bg), color(c.default_fg)));
-            bar(msg, back, ink, renderer);
+            let latest = self.latest_button(bounds, &m);
+            bar(msg, back, ink, latest, renderer);
+            if let Some(button) = latest {
+                renderer.fill_quad(Quad { bounds: button, ..Quad::default() }, ink);
+                renderer.fill_text(
+                    text_run(LATEST.to_owned(), &m, button.width, Font { weight: Weight::Bold, ..MONO }),
+                    Point::new(button.x + 8.0, button.y + 4.0),
+                    back,
+                    button,
+                );
+            }
             return;
         }
         let starting = waits_for_disk(&self.handle).is_some_and(|since| since.elapsed() >= STARTING_SHOWN_AFTER);
@@ -523,9 +552,26 @@ impl<M: Clone> Widget<M, Theme, iced::Renderer> for TerminalView<M> {
         if let Some(msg) =
             msg.or_else(|| starting.then(|| "waiting for the disk · what you type isn't lost".to_owned()))
         {
-            bar(msg, Color::from_rgba8(224, 175, 104, 0.92), Color::from_rgb8(26, 27, 38), renderer);
+            bar(msg, Color::from_rgba8(224, 175, 104, 0.92), Color::from_rgb8(26, 27, 38), None, renderer);
         }
     }
+}
+
+/// What the button that scrolls a following terminal down to the latest says.
+const LATEST: &str = "↓ Latest";
+
+/// The bar along the bottom of a terminal of `bounds`, which says what it shows.
+fn bar_bounds(bounds: Rectangle, m: &Metrics) -> Rectangle {
+    let h = m.cell_h + 8.0;
+    Rectangle { x: bounds.x, y: bounds.y + bounds.height - h, width: bounds.width, height: h }
+}
+
+/// The button at the right end of the bar that scrolls a following terminal
+/// down to the latest.
+fn latest_bounds(bounds: Rectangle, m: &Metrics) -> Rectangle {
+    let bar = bar_bounds(bounds, m);
+    let width = (LATEST.chars().count() as f32 * m.cell_w + 16.0).min(bar.width);
+    Rectangle { x: bar.x + bar.width - width, width, ..bar }
 }
 
 fn text_run(content: String, m: &Metrics, width: f32, font: Font) -> text::Text<String, Font> {
@@ -691,6 +737,19 @@ mod tests {
             let mut f = PaneFocus { focus, pane };
             if Some(pane) == target { f.focus() } else { f.unfocus() }
         }
+    }
+
+    #[test]
+    fn the_latest_button_sits_at_the_right_of_the_bar() {
+        let m = Metrics { font_size: 14.0, cell_w: 8.0, cell_h: 18.0 };
+        let bounds = Rectangle { x: 10.0, y: 20.0, width: 600.0, height: 400.0 };
+        let (bar, button) = (bar_bounds(bounds, &m), latest_bounds(bounds, &m));
+        assert_eq!((button.y, button.height), (bar.y, bar.height));
+        assert_eq!(button.x + button.width, bounds.x + bounds.width, "at the right end");
+        assert_eq!(bar.y + bar.height, bounds.y + bounds.height, "along the bottom");
+        assert!(button.width > LATEST.chars().count() as f32 * m.cell_w, "its text fits");
+        let narrow = Rectangle { width: 40.0, ..bounds };
+        assert_eq!(latest_bounds(narrow, &m).width, 40.0, "no wider than the terminal");
     }
 
     #[test]

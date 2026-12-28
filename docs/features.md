@@ -130,11 +130,12 @@ PNG, JPEG, GIF (first frame), WebP, BMP, ICO, TIFF, TGA, QOI, PNM, and SVG files
 
 ### Music and video
 
-Click a music file or video in **Files** to play it in a file tab. This works with either editor setting. Moving to another file or session pauses playback. Closing the tab stops it. Tabs restored after a restart open paused.
+Click a music file or video in **Files** to play it in a file tab. This works with either editor setting. One file plays at a time: playing another pauses the first where it is. Music keeps playing when you move to another file, session, or the settings. A video pauses when you move away from it. Closing the tab stops playback. Tabs restored after a restart open paused.
 
 - **Music** plays directly in Terminal Rooster. Supported formats include MP3, WAV, FLAC, Ogg Vorbis, AAC, M4A with AAC audio, and AIFF. Click the waveform to jump to a point in the track.
 - **Video** requires `ffmpeg` and `ffprobe` on your computer's `PATH`. The player opens MP4, M4V, MOV, MKV, WebM, AVI, MPG, MPEG, OGV, WMV, and FLV files with codecs supported by your FFmpeg installation. The preview fits within 1280 × 720 at 30 frames per second. Click the video to pause or resume.
 - **Controls** show elapsed time and duration. Drag the timeline to seek, adjust **Volume**, or use **Stop** to return to the beginning. The meters show peak audio levels in dBFS. A peak at 0 dBFS reaches full scale.
+- **Speaker:** The file that is playing shows a speaker on its tab, its session, and its project. Click any of them to mute playback without stopping it. The speaker is then crossed out; click it again to turn the sound back on. The same button sits beside **Volume**, and moving the volume also turns the sound back on.
 
 Local files stream from disk. In an SSH project, the player downloads a temporary copy of the file and plays it on your computer. Remote playback supports files up to 32 MB.
 

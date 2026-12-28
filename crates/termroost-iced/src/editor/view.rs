@@ -41,11 +41,15 @@ impl App {
             return space::vertical().height(0).into();
         };
         let hues = Hues::of(&self.active_theme());
-        // A file's tab leads with the icon its name has in the Files tab.
-        let tab = |label: String, look: Option<Look>, selected: bool, msg: Message, close: Option<Message>| {
+        let sounding = self.sounding();
+        // A file's tab leads with the icon its name has in the Files tab, and
+        // the one that plays has its speaker after the name.
+        let tab = |label: String, look: Option<Look>, selected: bool, msg: Message, close: Option<Message>, id| {
             let font = if selected { SEMIBOLD } else { theme::UI };
             let icon = look.map(|look| file_icons::icon(look, hues, false, 13.0));
-            let label = row![icon, text(label).size(TAB_TEXT).font(font).wrapping(text::Wrapping::None)]
+            let speaker =
+                sounding.as_ref().filter(|s| Some(s.doc) == id).map(|s| super::media::speaker(s, 13.0, false));
+            let label = row![icon, text(label).size(TAB_TEXT).font(font).wrapping(text::Wrapping::None), speaker]
                 .spacing(5)
                 .align_y(Alignment::Center);
             let style = theme::segment(selected);
@@ -73,7 +77,7 @@ impl App {
             Element::from(context_menu(tab, menu, Message::Editor(EditorMsg::Menu(None))))
         };
         let terminals =
-            tab("Terminals".into(), None, files.shown.is_none(), Message::Editor(EditorMsg::Show(None)), None);
+            tab("Terminals".into(), None, files.shown.is_none(), Message::Editor(EditorMsg::Show(None)), None, None);
         let mut strip = row![with_menu(terminals.into(), MenuOf::Terminals, 0)].spacing(4).align_y(Alignment::Center);
         for (at, doc) in files.open.iter().enumerate() {
             let mut name = doc.label();
@@ -88,6 +92,7 @@ impl App {
                 files.shown == Some(doc.id),
                 Message::Editor(EditorMsg::Show(Some(doc.id))),
                 Some(Message::Editor(EditorMsg::Close(doc.id))),
+                Some(doc.id),
             );
             // The menu takes the tooltip's place while it is open.
             let item = tip(item, display_dir(&doc.path), tooltip::Position::Bottom);

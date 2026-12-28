@@ -6,16 +6,40 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Quad, Renderer as _};
 use iced::advanced::widget::{self, Widget};
 use iced::advanced::{Clipboard, Shell, mouse};
-use iced::widget::{center, column, container, image, mouse_area, progress_bar, row, slider, text};
+use iced::widget::{button, center, column, container, image, mouse_area, progress_bar, row, slider, text, tooltip};
 use iced::{Alignment, Color, Element, Event, Length, Rectangle, Size, Theme};
 
-use super::{Action, App, DocId, EditorMsg, MediaDoc, Message, OpenFile, Waveform, audio};
+use super::{Action, App, DocId, EditorMsg, MediaDoc, Message, OpenFile, Sounding, Waveform, audio};
+use crate::icons::{self, Icon};
 use crate::sidebar::muted_text;
 use crate::theme::{self, Tone};
 use crate::ui;
 
 fn message(id: DocId, action: Action) -> Message {
     Message::Editor(EditorMsg::Media(id, action))
+}
+
+/// The speaker of the file that plays, `size` pixels square, for its tab
+/// and the rows of its session and project: crossed out while it is muted.
+/// A click mutes it, or turns its sound back on. On a row its tooltip says
+/// so; a tab has a tooltip of its own.
+pub(crate) fn speaker<'a>(sounding: &Sounding, size: f32, with_tip: bool) -> Element<'a, Message> {
+    let muted = sounding.muted;
+    let glyph = if muted { Icon::SpeakerMuted } else { Icon::Speaker };
+    let ink = move |t: &Theme| if muted { theme::muted(t) } else { theme::accent(t) };
+    let speaker = button(icons::icon(glyph, size, ink))
+        .padding(1)
+        .style(theme::button_ghost)
+        .on_press(message(sounding.doc, Action::Mute));
+    if !with_tip {
+        return speaker.into();
+    }
+    let label = if muted {
+        format!("{} is muted\nClick to hear it", sounding.name)
+    } else {
+        format!("Playing {}\nClick to mute", sounding.name)
+    };
+    ui::tip(speaker, label, tooltip::Position::Bottom)
 }
 
 impl App {
@@ -82,17 +106,22 @@ impl App {
                 .step(0.01_f32)
                 .width(110)
                 .style(theme::slider_track);
-            controls = controls.push(row![muted_text("Volume"), volume].align_y(Alignment::Center).spacing(8));
+            let mute = if media.muted {
+                ui::icon_button(Icon::SpeakerMuted, message(id, Action::Mute), "Turn the sound back on")
+            } else {
+                ui::icon_button(Icon::Speaker, message(id, Action::Mute), "Mute")
+            };
+            controls = controls.push(row![muted_text("Volume"), mute, volume].align_y(Alignment::Center).spacing(8));
         }
         player = player.push(controls.wrap());
         if info.channels > 0 {
             let [left, right] = if playing { media.levels } else { [0.0; 2] };
             player = player.push(ui::divider());
             if info.channels == 1 {
-                player = player.push(meter("Mono", left * media.volume));
+                player = player.push(meter("Mono", left * media.heard()));
             } else {
-                player =
-                    player.push(column![meter("L", left * media.volume), meter("R", right * media.volume)].spacing(4));
+                player = player
+                    .push(column![meter("L", left * media.heard()), meter("R", right * media.heard())].spacing(4));
             }
         }
         container(player).padding(18).width(Length::Fill).height(Length::Fill).style(theme::terminal_frame).into()

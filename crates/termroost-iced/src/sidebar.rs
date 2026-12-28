@@ -448,14 +448,18 @@ impl App {
     }
 
     /// What a row shows beside its name for the `projects` it stands for:
-    /// what runs in their terminals, then their alert, or a dot for new
-    /// output.
-    pub(crate) fn marks_of<'a>(&'a self, projects: &[&Project]) -> [Element<'a, Message>; 2] {
+    /// the speaker of a file of theirs that plays, what runs in their
+    /// terminals, then their alert, or a dot for new output.
+    pub(crate) fn marks_of<'a>(&'a self, projects: &[&Project]) -> [Element<'a, Message>; 3] {
         let s = self.core.state();
         let tabs = || projects.iter().flat_map(|p| s.tabs_of(p.id));
         let notice = self.notice_of(tabs().flat_map(|t| t.layout.panes()));
         let busy = self.busy_in(tabs().flat_map(|t| t.layout.panes()));
-        [busy_mark(busy, theme::accent), marker(notice, tabs().any(|t| self.activity.contains(&t.id)))]
+        let speaker = self
+            .sounding()
+            .filter(|playing| tabs().any(|t| t.id == playing.tab))
+            .map(|playing| crate::editor::media::speaker(&playing, 13.0, true));
+        [speaker.into(), busy_mark(busy, theme::accent), marker(notice, tabs().any(|t| self.activity.contains(&t.id)))]
     }
 
     fn rename_input(&self, target: RenameTarget) -> Option<Element<'_, Message>> {
@@ -827,7 +831,13 @@ impl App {
         // A long name wraps, breaking inside a word too when one doesn't fit.
         let name = text(&tab.title).size(NAME_SIZE).width(Length::Fill).wrapping(text::Wrapping::WordOrGlyph);
         let busy = on_first_line(busy_mark(self.busy_in(panes.iter().copied()), theme::accent));
-        let mut label = column![row![on_first_line(marks), name, busy, on_first_line(badge)].spacing(6)].spacing(2);
+        // The speaker of a file of the session's that plays.
+        let speaker = self
+            .sounding()
+            .filter(|playing| playing.tab == tab.id)
+            .map(|playing| on_first_line(crate::editor::media::speaker(&playing, NAME_SIZE, true)));
+        let mut label =
+            column![row![on_first_line(marks), name, speaker, busy, on_first_line(badge)].spacing(6)].spacing(2);
         if let Some(badge) = self.gone_badge(tab) {
             label = label.push(badge);
         } else if let Some(head) = self.git_of(tab).and_then(|g| g.head.as_ref()) {

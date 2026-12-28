@@ -1,5 +1,10 @@
 //! The file tab for music and videos. Opening a file from the tree asks it
 //! to play. Restoring the tab or showing a file for an agent never does.
+//!
+//! One file plays at a time: starting another stops it where it is. Music
+//! plays on while its tab is hidden, until the tab closes; a video stops
+//! once it is off screen. A speaker marks the file that plays on its tab,
+//! its session and its project, and mutes it when clicked.
 
 mod audio;
 mod playback;
@@ -21,6 +26,7 @@ use crate::app::{App, Message};
 use crate::files::try_on_thread;
 use audio::Waveform;
 pub(crate) use playback::Playback;
+pub(crate) use view::speaker;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -133,6 +139,8 @@ pub struct MediaDoc {
     // seek on release, even for a video which needs new decoders.
     dragging: Option<Duration>,
     volume: f32,
+    /// Silenced from its speaker, keeping its volume for when it isn't.
+    muted: bool,
     levels: [f32; 2],
     error: Option<String>,
 }
@@ -147,6 +155,17 @@ pub enum Action {
     Release,
     Seek(f32),
     Volume(f32),
+    /// Mute it, or turn its sound back on.
+    Mute,
+}
+
+/// The file that plays with sound: on which tab, and whether it is muted.
+#[derive(Clone, Debug)]
+pub(crate) struct Sounding {
+    pub doc: DocId,
+    pub tab: termroost_core::TabId,
+    pub name: String,
+    pub muted: bool,
 }
 
 impl App {
@@ -172,6 +191,7 @@ impl App {
             position: Duration::ZERO,
             dragging: None,
             volume: 1.0,
+            muted: false,
             levels: [0.0; 2],
             error: None,
         }));
@@ -190,20 +210,37 @@ impl App {
         .map(move |r| Message::Editor(EditorMsg::Media(id, Action::Waveform(r))))
     }
 
-    /// A click in Files, including on an already open, paused track.
+    /// A click in Files, including on an already open, paused track. It
+    /// stops whatever else plays.
     pub(crate) fn play_opened_media(&mut self, id: DocId) {
         let Some((_, doc)) = self.doc(id) else { return };
         if matches!(doc.kind, DocKind::Media(_) | DocKind::Restored(OpenAs::Media))
             || matches!(doc.kind, DocKind::Loading) && kind_of(&doc.path).is_some()
         {
             if !self.playing(id) {
-                self.playback = Some(Playback::new(id, false));
+                self.play(id);
             }
+        }
+    }
+
+    /// Plays `id` from where it is, in place of whatever played.
+    fn play(&mut self, id: DocId) {
+        self.playback = Some(Playback::new(id, false));
+        // Its own frames take the place of the still.
+        if self.preview.as_ref().is_some_and(|p| p.id == id) {
+            self.preview = None;
         }
     }
 
     fn playing(&self, id: DocId) -> bool {
         self.playback.as_ref().is_some_and(|p| p.id == id && !p.preview)
+    }
+
+    /// The file playing with sound, once it has been read.
+    pub(crate) fn sounding(&self) -> Option<Sounding> {
+        let (tab, doc) = self.doc(self.playback.as_ref()?.id)?;
+        let DocKind::Media(media) = &doc.kind else { return None };
+        (media.info.channels > 0).then(|| Sounding { doc: doc.id, tab, name: doc.label(), muted: media.muted })
     }
 
     fn media_mut(&mut self, id: DocId) -> Option<&mut MediaDoc> {
@@ -213,36 +250,64 @@ impl App {
         }
     }
 
+    /// Whether the file playing goes on: music does as long as its tab is
+    /// open, a video while it is on screen.
+    fn plays_on(&self, id: DocId) -> bool {
+        let Some((_, doc)) = self.doc(id) else { return false };
+        let video = match &doc.kind {
+            DocKind::Media(media) => media.info.video.is_some(),
+            _ => kind_of(&doc.path) == Some(Kind::Video),
+        };
+        !video || self.on_screen(id)
+    }
+
+    /// Lets go of the frames on their way to a file whose player stopped.
+    fn drop_frames(&mut self, id: DocId) {
+        if let Some(media) = self.media_mut(id) {
+            media.dragging = None;
+            media.uploading = None;
+        }
+    }
+
     /// Run after any change of session, file or settings. Dropping the
     /// receiver stops its worker and discards any frames still on the way.
     pub(crate) fn sync_playback(&mut self) {
         if let Some(id) = self.playback.as_ref().map(|p| p.id)
-            && !self.on_screen(id)
+            && !self.plays_on(id)
         {
             self.playback = None;
-            if let Some(media) = self.media_mut(id) {
-                media.dragging = None;
-                media.uploading = None;
-            }
+            self.drop_frames(id);
+        }
+        if let Some(id) = self.preview.as_ref().map(|p| p.id)
+            && !self.on_screen(id)
+        {
+            self.preview = None;
+            self.drop_frames(id);
         }
         // An agent may open a video in a background session, or loading
-        // may finish while another tab is on screen.
-        if self.playback.is_none()
+        // may finish while another tab is on screen. Music playing in
+        // another tab leaves the video its still.
+        if self.preview.is_none()
             && let Some(OpenFile { id, kind: DocKind::Media(media), .. }) = self.shown_doc()
             && self.on_screen(*id)
+            && !self.playing(*id)
             && media.info.video.is_some()
             && media.picture.is_none()
             && media.uploading.is_none()
             && media.error.is_none()
         {
-            self.playback = Some(Playback::new(*id, true));
+            self.preview = Some(Playback::new(*id, true));
         }
-        let Some(playback) = &self.playback else { return };
-        let id = playback.id;
-        if playback.started() {
-            return;
-        }
-        let preview = playback.preview;
+        self.start_player(false);
+        self.start_player(true);
+    }
+
+    /// Starts the player that plays, or the one that draws a still, once its
+    /// file has been read.
+    fn start_player(&mut self, preview: bool) {
+        let player = if preview { &self.preview } else { &self.playback };
+        let Some(player) = player.as_ref().filter(|p| !p.started()) else { return };
+        let id = player.id;
         let Some(OpenFile { path, kind: DocKind::Media(media), .. }) = self.doc_mut(id) else { return };
         if !preview && Some(media.position) == media.info.duration {
             media.position = Duration::ZERO;
@@ -250,10 +315,24 @@ impl App {
         media.uploading = None;
         media.error = None;
         media.levels = [0.0; 2];
-        let (path, info, position, volume) = (path.clone(), (*media.info).clone(), media.position, media.volume);
-        if let Some(playback) = &mut self.playback {
-            playback.start(path, info, position, volume, self.media_workers.clone());
+        let (path, info, position, volume) = (path.clone(), (*media.info).clone(), media.position, media.heard());
+        let workers = self.media_workers.clone();
+        let player = if preview { &mut self.preview } else { &mut self.playback };
+        if let Some(player) = player {
+            player.start(path, info, position, volume, workers);
         }
+    }
+
+    /// How often to read what the players sent: for every frame while one's
+    /// file is on screen, else just often enough to see the music end.
+    pub(crate) fn media_tick_every(&self) -> Option<Duration> {
+        let started = || [&self.playback, &self.preview].into_iter().flatten().filter(|p| p.started());
+        started().next()?;
+        Some(if started().any(|p| self.on_screen(p.id)) {
+            Duration::from_secs(1) / playback::FPS
+        } else {
+            Duration::from_millis(250)
+        })
     }
 
     pub(super) fn update_media(&mut self, id: DocId, action: Action) -> Task<Message> {
@@ -267,8 +346,11 @@ impl App {
                         Ok(texture) => media.picture = Some(texture),
                         Err(e) => {
                             media.error = Some(format!("Can't display video: {e}"));
-                            if self.playback.as_ref().is_some_and(|p| p.id == id) {
+                            if playing {
                                 self.playback = None;
+                            }
+                            if self.preview.as_ref().is_some_and(|p| p.id == id) {
+                                self.preview = None;
                             }
                         }
                     }
@@ -282,12 +364,17 @@ impl App {
                 media.waveform = Some(wave);
             }
             Action::Waveform(Err(e)) => media.error = Some(format!("Can't draw the waveform: {e}")),
-            Action::Toggle => self.playback = (!playing).then(|| Playback::new(id, false)),
+            Action::Toggle if playing => self.playback = None,
+            Action::Toggle => self.play(id),
+            // Moving the volume is asking to hear it.
             Action::Volume(volume) => {
                 media.volume = volume;
-                if let Some(p) = self.playback.as_ref().filter(|p| p.id == id) {
-                    p.set_volume(volume);
-                }
+                media.muted = false;
+                self.set_heard(id);
+            }
+            Action::Mute => {
+                media.muted = !media.muted;
+                self.set_heard(id);
             }
             Action::Drag(fraction) => media.dragging = media.info.duration.map(|d| d.mul_f64(f64::from(fraction))),
             Action::Release | Action::Seek(_) | Action::Stop => {
@@ -301,16 +388,43 @@ impl App {
                 let Some(target) = target else { return Task::none() };
                 media.position = target;
                 media.dragging = None;
+                let video = media.info.video.is_some();
                 let resume = playing && !matches!(action, Action::Stop) && Some(target) != media.info.duration;
-                self.playback = (resume || media.info.video.is_some()).then(|| Playback::new(id, !resume));
+                if resume {
+                    self.play(id);
+                } else {
+                    // Only this file's player: music elsewhere plays on.
+                    if playing {
+                        self.playback = None;
+                    }
+                    if video {
+                        self.preview = Some(Playback::new(id, true));
+                    }
+                }
             }
         }
         Task::none()
     }
 
+    /// Passes a file's volume to its player, if it plays.
+    fn set_heard(&self, id: DocId) {
+        if let (Some(player), Some((_, OpenFile { kind: DocKind::Media(media), .. }))) =
+            (self.playback.as_ref().filter(|p| p.id == id), self.doc(id))
+        {
+            player.set_volume(media.heard());
+        }
+    }
+
     pub(super) fn media_tick(&mut self) -> Task<Message> {
-        let Some(playback) = &self.playback else { return Task::none() };
-        let id = playback.id;
+        let playing = self.tick_player(false);
+        let still = self.tick_player(true);
+        Task::batch([playing, still])
+    }
+
+    fn tick_player(&mut self, preview: bool) -> Task<Message> {
+        let player = if preview { &self.preview } else { &self.playback };
+        let Some(player) = player else { return Task::none() };
+        let id = player.id;
         // At most one upload in flight. The bounded playback channel keeps
         // the newest frames if the renderer falls behind.
         if let Some((_, OpenFile { kind: DocKind::Media(media), .. })) = self.doc(id)
@@ -318,7 +432,14 @@ impl App {
         {
             return Task::none();
         }
-        let Some(event) = playback.next() else { return Task::none() };
+        let Some(event) = player.next() else { return Task::none() };
+        let stop = |app: &mut Self| {
+            if preview {
+                app.preview = None;
+            } else {
+                app.playback = None;
+            }
+        };
         let Some(media) = self.media_mut(id) else { return Task::none() };
         match event {
             playback::Event::Frame { position, levels, picture } => {
@@ -330,17 +451,19 @@ impl App {
             }
             playback::Event::Warning(e) => media.error = Some(e),
             playback::Event::End => {
-                media.position = media.info.duration.unwrap_or_default();
-                self.playback = None;
+                if !preview {
+                    media.position = media.info.duration.unwrap_or_default();
+                }
+                stop(self);
             }
             playback::Event::Preview(picture) => {
                 let upload = media.upload(id, picture);
-                self.playback = None;
+                stop(self);
                 return upload;
             }
             playback::Event::Failed(e) => {
                 media.error = Some(e);
-                self.playback = None;
+                stop(self);
             }
         }
         Task::none()
@@ -348,6 +471,11 @@ impl App {
 }
 
 impl MediaDoc {
+    /// The volume it plays at: none while muted.
+    fn heard(&self) -> f32 {
+        if self.muted { 0.0 } else { self.volume }
+    }
+
     fn upload(&mut self, id: DocId, picture: image::Handle) -> Task<Message> {
         let frame = picture.id();
         if self.picture.as_ref().is_some_and(|p| p.handle().id() == frame) {

@@ -878,8 +878,11 @@ pub struct App {
     pub(crate) searches: Searches,
     /// The files each session has open.
     pub(crate) editors: HashMap<TabId, SessionFiles>,
-    /// Only the visible file can play.
+    /// The one file that plays: music on while its tab is hidden, a video
+    /// while it is on screen.
     pub(crate) playback: Option<crate::editor::media::Playback>,
+    /// Draws the still of the video on screen while it doesn't play.
+    pub(crate) preview: Option<crate::editor::media::Playback>,
     pub(crate) media_workers: crate::editor::media::Workers,
     /// The tab of the strip of open files whose menu is open.
     pub(crate) strip_menu: Option<MenuOf>,
@@ -1123,6 +1126,7 @@ impl App {
             searches: Searches::default(),
             editors: HashMap::new(),
             playback: None,
+            preview: None,
             media_workers: Default::default(),
             strip_menu: None,
             editor_popup: None,
@@ -1299,8 +1303,8 @@ impl App {
         if self.meter_shows() {
             subs.push(iced::time::every(meter::POLL).map(|_| Message::Meter(MeterMsg::Poll)));
         }
-        if self.playback.as_ref().is_some_and(|p| p.started()) {
-            subs.push(iced::time::every(Duration::from_millis(33)).map(|_| Message::Editor(EditorMsg::MediaTick)));
+        if let Some(every) = self.media_tick_every() {
+            subs.push(iced::time::every(every).map(|_| Message::Editor(EditorMsg::MediaTick)));
         }
         if let Some(prompts) = &self.askpass {
             subs.push(Subscription::run_with(Prompts(prompts.clone()), |p| p.0.clone()).map(Message::AskPass));
@@ -3019,6 +3023,7 @@ impl App {
         // Agents can't reach it any more.
         self.mcp = None;
         self.playback = None;
+        self.preview = None;
         self.media_workers.shutdown();
         // A file half rewritten by the search dialog would be left cut short.
         search::wait_for_writing();

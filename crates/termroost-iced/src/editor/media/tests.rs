@@ -7,6 +7,7 @@ use iced::futures::{FutureExt, StreamExt, executor::block_on};
 use iced_test::runtime;
 
 use super::*;
+use crate::connections::tests::shot;
 use crate::editor::{FileEditor, tests::app_with_a_project};
 use crate::files::FilesMsg;
 
@@ -50,7 +51,7 @@ fn music_has_a_waveform_a_duration_and_separate_levels() {
 }
 
 #[test]
-fn a_click_in_files_plays_but_a_hidden_tab_does_not() {
+fn a_click_in_files_plays_and_going_back_to_the_terminals_does_not_stop_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = music(dir.path());
     let mut app = app_with_a_project(dir.path(), dir.path());
@@ -62,10 +63,13 @@ fn a_click_in_files_plays_but_a_hidden_tab_does_not() {
     assert!(!doc.goes_to_lines() && matches!(doc.kind, DocKind::Loading));
     assert!(app.playing(id));
 
-    // The file finishes loading after the user has gone back to the terminals.
+    // The file finishes loading after the user has gone back to the
+    // terminals, and plays on. Pause it before an update starts a real
+    // sound device.
     let _ = app.update(Message::Editor(EditorMsg::Show(None)));
-    let _ = app
-        .update(Message::Editor(EditorMsg::MediaLoaded(id, Info::read(&Machine::Local, &path, &Workers::default()))));
+    assert!(app.playing(id));
+    let _ = app.media_loaded(id, Info::read(&Machine::Local, &path, &Workers::default()).unwrap());
+    let _ = app.update_media(id, Action::Toggle);
     let _ = app.update(Message::Editor(EditorMsg::Show(Some(id))));
     assert!(app.playback.is_none());
     let _ = app.update_media(id, Action::Waveform(audio::waveform(&path, || false).map(Arc::new)));
@@ -94,6 +98,57 @@ fn a_click_in_files_plays_but_a_hidden_tab_does_not() {
     let _ = app.update_media(id, Action::Toggle);
     let _ = app.update(Message::Editor(EditorMsg::Close(id)));
     assert!(app.playback.is_none() && app.shown_doc().is_none());
+}
+
+#[test]
+fn music_plays_on_in_a_hidden_tab_with_its_speaker_and_one_file_plays_at_a_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = music(dir.path());
+    let second = dir.path().join("second.wav");
+    std::fs::copy(&first, &second).unwrap();
+    let mut app = app_with_a_project(dir.path(), dir.path());
+    let tab = app.active_tab_id().unwrap();
+    let _ = app.open_file(first.clone());
+    let id = app.shown_doc().unwrap().id;
+    let _ = app.update_editor(EditorMsg::MediaLoaded(id, Info::read(&Machine::Local, &first, &Workers::default())));
+    // Silent, though it plays on a real sound device.
+    let _ = app.update_media(id, Action::Volume(0.0));
+    let _ = app.update_files(FilesMsg::Open(first));
+    assert!(app.playing(id));
+    let speaker = |app: &App| app.sounding().map(|s| (s.doc, s.tab, s.muted));
+    assert_eq!(speaker(&app), Some((id, tab, false)));
+    shot(&app, "music-player");
+
+    // The terminals, then the settings, take the player's place.
+    let _ = app.update(Message::Editor(EditorMsg::Show(None)));
+    shot(&app, "music-hidden");
+    assert!(app.playing(id) && app.playback.as_ref().unwrap().started());
+    assert_eq!(app.media_tick_every(), Some(Duration::from_millis(250)), "only to see it end");
+    let _ = app.update(Message::OpenSettings);
+    assert!(app.playing(id));
+    let _ = app.update(Message::CloseSettings);
+
+    // A click on its speaker mutes it, and moving the volume turns the
+    // sound back on.
+    let _ = app.update(Message::Editor(EditorMsg::Media(id, Action::Mute)));
+    assert_eq!(speaker(&app), Some((id, tab, true)));
+    shot(&app, "music-muted");
+    let _ = app.update(Message::Editor(EditorMsg::Media(id, Action::Volume(0.0))));
+    assert_eq!(speaker(&app), Some((id, tab, false)));
+    let _ = app.update(Message::Editor(EditorMsg::Media(id, Action::Mute)));
+    assert!(app.playing(id), "muting doesn't stop it");
+
+    // Playing another file stops it where it is.
+    let _ = app.update(Message::Files(FilesMsg::Open(second)));
+    let other = app.shown_doc().unwrap().id;
+    assert_ne!(other, id);
+    assert!(app.playing(other) && !app.playing(id));
+    assert!(app.sounding().is_none(), "no speaker until it is read");
+    assert!(app.media_mut(id).unwrap().muted, "it stays muted");
+
+    // A track that plays stops with its tab.
+    let _ = app.update(Message::Editor(EditorMsg::Close(other)));
+    assert!(app.playback.is_none());
 }
 
 #[test]
@@ -208,8 +263,11 @@ fn video_frames_and_audio_start_at_the_requested_time() {
     let _ = app.update(Message::Editor(EditorMsg::Media(id, Action::Toggle)));
     assert!(app.playing(id));
     assert_eq!(app.media_mut(id).unwrap().position, Duration::ZERO, "replay starts over");
+    let _ = app.update(Message::Editor(EditorMsg::Show(None)));
+    assert!(!app.playing(id), "a video stops once it is off screen");
+    let _ = app.update(Message::Editor(EditorMsg::Show(Some(id))));
     let _ = app.update(Message::Editor(EditorMsg::Close(id)));
-    assert!(app.playback.is_none());
+    assert!(app.playback.is_none() && app.preview.is_none());
 }
 
 fn renderer() -> iced::Renderer {
@@ -421,8 +479,8 @@ fn background_loading_requests_a_paused_preview_when_shown() {
     let _ = app.update(Message::Editor(EditorMsg::MediaLoaded(id, Ok(info))));
     assert!(app.playback.is_none());
     let _ = app.update(Message::Editor(EditorMsg::Show(Some(id))));
-    let preview = app.playback.as_ref().unwrap();
-    assert!(preview.preview && !app.playing(id));
+    let preview = app.preview.as_ref().unwrap();
+    assert!(preview.preview && !app.playing(id) && app.playback.is_none());
     assert!(matches!(next_event(preview), playback::Event::Preview(_)));
 }
 

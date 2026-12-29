@@ -14,8 +14,8 @@ use termroost_core::agent::key::Permission;
 use termroost_core::session::shell::{self, ShellOption};
 use termroost_core::session::{bundled_bash, bundled_nvim, nvim_themes};
 use termroost_core::{
-    Activity, AgentEvent, AgentKind, Alert, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId, ProjectId,
-    RemoteStatus, TabId, TaskId, dictation, git,
+    Activity, AgentEvent, AgentKind, Alert, AppState, Axis, Command, Core, Event, GroupId, NoteId, Outcome, PaneId,
+    ProjectId, RemoteStatus, TabId, TaskId, dictation, git,
 };
 
 use crate::all_tasks::{AllTasks, AllTasksMsg};
@@ -40,7 +40,7 @@ use crate::mcp::{McpMsg, McpOpening, McpServer};
 use crate::meter::{self, Meter, MeterMsg};
 use crate::mythos::{MythosForm, MythosMsg};
 use crate::notes::{Notes, NotesMsg};
-use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, Toast};
+use crate::notify::{self, About, Category, Inbox, Level, Notice, PaneNotices, TaskChange, Toast};
 use crate::project_form::{ProjectForm, ProjectMsg};
 use crate::recent::{self, RecentMenu, RecentMsg};
 use crate::remote_helpers::{Helpers, HelpersMsg};
@@ -3139,21 +3139,24 @@ impl App {
     }
 
     /// A task an agent (`agent`: its name, when known) added to a project's
-    /// list: says so as loudly as the user chose for what agents do. It
-    /// goes in the list under the bell, and pops up when that is prominent,
-    /// wherever the user looks: the task is added at the list's end, which
-    /// may be out of sight. `text`: the task's, as much as is shown.
-    pub(crate) fn task_added(
+    /// list, or changed there (`task`: `None` once it is removed): says so
+    /// as loudly as the user chose for what agents do. It goes in the list
+    /// under the bell, and pops up when that is prominent, wherever the
+    /// user looks: the task is added at the list's end, which may be out of
+    /// sight, and the list the user keeps is not changed behind their back.
+    /// `text`: the task's, as much as is shown.
+    pub(crate) fn task_changed(
         &mut self,
         project: ProjectId,
-        task: TaskId,
+        task: Option<TaskId>,
+        change: TaskChange,
         agent: Option<&str>,
         text: &str,
     ) -> Task<Message> {
         let level = self.prefs.level(Category::Agent);
         let about = About::Task { project, task };
         let Some(place) = self.place(about).filter(|_| level != Level::Off) else { return Task::none() };
-        let notice = Notice::task_added(agent, text);
+        let notice = Notice::task_changed(agent, change, text);
         tracing::debug!(%project, headline = %notice.headline, "notification");
         let entry = self.inbox.push(about, notice.clone(), chrono::Local::now().timestamp());
         if level != Level::Prominent {
@@ -3164,7 +3167,7 @@ impl App {
 
     /// A session an agent (`agent`: its name, when known) opened in the
     /// worktree folder `folder`: says so as loudly as the user chose for
-    /// what agents do, as of a task added (see `task_added`). It was
+    /// what agents do, as of a task added (see `task_changed`). It was
     /// opened out of view, so the pop-up's Show goes there.
     pub(crate) fn session_opened(&mut self, tab: TabId, agent: Option<&str>, folder: &str) -> Task<Message> {
         let level = self.prefs.level(Category::Agent);
@@ -3187,19 +3190,24 @@ impl App {
             About::Pane(pane) => self.place_of(pane),
             About::Task { project, task } => {
                 let s = self.core.state();
-                s.task(task).filter(|t| t.project == project)?;
-                Some(format!("Tasks · {}", s.project(project)?.name))
+                let name = &s.project(project).filter(|_| tasks_there(s, project, task))?.name;
+                Some(format!("Tasks · {name}"))
             }
         }
     }
 
     /// Brings the tasks of a project into view, for the task a notification
-    /// is about, and the window too: the project, in the session the task
-    /// is linked to if it is linked to one, and the Tasks tab, its list at
-    /// the end, where new tasks go. The keyboard stays with the terminal.
-    fn show_task(&mut self, project: ProjectId, task: TaskId) -> Task<Message> {
+    /// is about (`None`: one that was removed), and the window too: the
+    /// project, in the session the task is linked to if it is linked to
+    /// one, and the Tasks tab, its list at the end, where new tasks go. The
+    /// keyboard stays with the terminal.
+    fn show_task(&mut self, project: ProjectId, task: Option<TaskId>) -> Task<Message> {
         let s = self.core.state();
-        let Some(linked) = s.task(task).filter(|t| t.project == project).map(|t| t.tab) else { return Task::none() };
+        if !tasks_there(s, project, task) {
+            return Task::none();
+        }
+        let found = task.and_then(|task| s.task(task));
+        let (linked, done) = (found.and_then(|t| t.tab), found.is_some_and(|t| t.done));
         if self.settings.is_some() {
             self.commit_shell();
             self.settings = None;
@@ -3214,9 +3222,13 @@ impl App {
             None => self.dispatch(Command::SelectProject(project)),
         };
         // "This session only" lists the tasks of the session on screen: a
-        // task of no session would not be among them.
-        if linked.is_none() && self.prefs.tasks_this_tab_only {
+        // task of no session would not be among them, nor a done one
+        // without "Show done".
+        if task.is_some() && linked.is_none() && self.prefs.tasks_this_tab_only {
             self.prefs.tasks_this_tab_only = false;
+        }
+        if done {
+            self.prefs.show_done = true;
         }
         self.prefs.panel_open = true;
         self.prefs.side_tab = SideTab::Tasks;
@@ -3283,7 +3295,7 @@ impl App {
         // was deleted or archived.
         let there = |about: About| match about {
             About::Pane(pane) => s.pane(pane).is_some(),
-            About::Task { project, task } => s.task(task).is_some_and(|t| t.project == project),
+            About::Task { project, task } => tasks_there(s, project, task),
         };
         self.toasts.retain(|t| there(t.about));
         self.inbox.retain(|e| there(e.about));
@@ -3625,6 +3637,12 @@ pub(crate) fn window_event(event: iced::Event, _status: iced::event::Status, id:
         iced::Event::Window(window::Event::Unfocused) => Some(Message::WindowFocus(id, false)),
         _ => None,
     }
+}
+
+/// Whether the tasks a notification is about are still there: the
+/// project's list, and the task on it, unless it was removed (`None`).
+fn tasks_there(s: &AppState, project: ProjectId, task: Option<TaskId>) -> bool {
+    s.project(project).is_some() && task.is_none_or(|task| s.task(task).is_some_and(|t| t.project == project))
 }
 
 /// Runs an install of TerminalRooster's own bash or Neovim (or a speech

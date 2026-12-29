@@ -234,7 +234,7 @@ mod tests {
     #[test]
     fn tools_are_listed_and_called() {
         let reply = now(r#"{"jsonrpc":"2.0","id":3,"method":"tools/list"}"#);
-        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(13));
+        assert_eq!(reply["result"]["tools"].as_array().map(Vec::len), Some(16));
         assert_eq!(
             plain(
                 r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"close_session","arguments":{"session":9}}}"#

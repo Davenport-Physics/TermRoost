@@ -24,8 +24,19 @@ use termroost_core::{AgentEvent, Alert, PaneId, ProjectId, TaskId};
 pub enum About {
     /// A terminal.
     Pane(PaneId),
-    /// A task an agent added to a project's list: the project's tasks.
-    Task { project: ProjectId, task: TaskId },
+    /// A task an agent added to a project's list, or checked off there
+    /// (`None`: one it removed): the project's tasks.
+    Task { project: ProjectId, task: Option<TaskId> },
+}
+
+/// What an agent did to a task of a project's list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TaskChange {
+    Added,
+    CheckedOff,
+    /// Put back to do.
+    Unchecked,
+    Removed,
 }
 
 impl From<PaneId> for About {
@@ -123,11 +134,17 @@ impl Notice {
     }
 
     /// An agent (`agent`: its name, when known) added a task to a project's
-    /// list; `task` is the task's text.
-    pub fn task_added(agent: Option<&str>, task: &str) -> Notice {
+    /// list, or changed one there; `task` is the task's text.
+    pub fn task_changed(agent: Option<&str>, change: TaskChange, task: &str) -> Notice {
+        let did = match change {
+            TaskChange::Added => "added",
+            TaskChange::CheckedOff => "checked off",
+            TaskChange::Unchecked => "unchecked",
+            TaskChange::Removed => "removed",
+        };
         Notice {
             category: Category::Agent,
-            headline: format!("{} added a task", agent.unwrap_or("An agent")),
+            headline: format!("{} {did} a task", agent.unwrap_or("An agent")),
             detail: Some(task.to_owned()),
             at: Instant::now(),
         }
@@ -553,16 +570,20 @@ mod tests {
 
     #[test]
     fn a_task_an_agent_added_is_told_as_what_agents_do() {
-        let n = Notice::task_added(Some("Claude Code"), "Fix the build");
+        let n = Notice::task_changed(Some("Claude Code"), TaskChange::Added, "Fix the build");
         assert_eq!(
             (n.category, n.headline.as_str(), n.detail.as_deref()),
             (Category::Agent, "Claude Code added a task", Some("Fix the build"))
         );
-        assert_eq!(Notice::task_added(None, "Fix the build").headline, "An agent added a task");
+        let said = |change| Notice::task_changed(None, change, "Fix the build").headline;
+        assert_eq!(said(TaskChange::Added), "An agent added a task");
+        assert_eq!(said(TaskChange::CheckedOff), "An agent checked off a task");
+        assert_eq!(said(TaskChange::Unchecked), "An agent unchecked a task");
+        assert_eq!(said(TaskChange::Removed), "An agent removed a task");
 
         // In the list it is no terminal's: one looked at leaves it new.
         let mut inbox = Inbox::default();
-        let task = About::Task { project: ProjectId(7), task: TaskId(9) };
+        let task = About::Task { project: ProjectId(7), task: Some(TaskId(9)) };
         inbox.push(task, n, 0);
         inbox.push(PaneId(1), failed(), 0);
         inbox.seen_pane(PaneId(1));

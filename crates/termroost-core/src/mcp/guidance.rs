@@ -28,11 +28,12 @@ const ABOUT: &str = "Terminal Rooster is the app whose terminals you may be runn
                      sessions, each working in one folder of a project; a git worktree's sessions work in its \
                      folder. Remove a worktree with remove_worktree rather than with git, so its sessions close \
                      with it. It has an editor too: open_file shows the user a file there. Each project has a task \
-                     list the user keeps: add_task adds to it. It draws a map of a project's code too, which the \
-                     user may know better than the code itself: show_on_code_map shows them where something \
-                     happens, step by step, when they ask where something is or how it works. search_code_map \
-                     finds things on it, read_code_map says what uses something, and link_code adds a connection \
-                     that the code itself doesn't show, such as an HTTP request and its handler.";
+                     list the user keeps: list_tasks reads it, add_task adds to it, check_task checks a task off, \
+                     and remove_task takes one off. It draws a map of a project's code too, which the user may \
+                     know better than the code itself: show_on_code_map shows them where something happens, step \
+                     by step, when they ask where something is or how it works. search_code_map finds things on \
+                     it, read_code_map says what uses something, and link_code adds a connection that the code \
+                     itself doesn't show, such as an HTTP request and its handler.";
 
 /// Told to agents of [`Guidance::Instructive`], before [`WHEN`].
 const ON_YOUR_OWN: &str = "The user has asked, in Terminal Rooster's settings, for you to use these tools on your \
@@ -40,7 +41,7 @@ const ON_YOUR_OWN: &str = "The user has asked, in Terminal Rooster's settings, f
 
 /// When to use a tool on one's own, by its name: in the instructions, and
 /// after the tool's own description.
-const WHEN: [(&str, &str); 7] = [
+const WHEN: [(&str, &str); 8] = [
     (
         super::tools::OPEN_FILE,
         "When you tell the user about a particular place in a file, such as where a bug is or the change to look \
@@ -61,6 +62,11 @@ const WHEN: [(&str, &str); 7] = [
         super::tools::ADD_TASK,
         "When the user asks to be reminded of something, or you come across work outside the task at hand that \
          shouldn't be lost, such as a bug elsewhere or a follow-up, add it with add_task.",
+    ),
+    (
+        super::tools::CHECK_TASK,
+        "When you finish the work a task on the project's task list is for, check it off with check_task; \
+         list_tasks gives its id.",
     ),
     (
         super::tools::SHOW_ON_CODE_MAP,

@@ -6,7 +6,7 @@ use std::path::{Component, PathBuf, Prefix};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::model::{ProjectId, TabId};
+use crate::model::{ProjectId, TabId, TaskId};
 
 /// The most characters a task added with [`Tool::AddTask`] has: its list
 /// shows every task whole.
@@ -70,6 +70,11 @@ pub enum Tool {
     },
     /// Every project in the list, with its folder.
     ListProjects,
+    /// The tasks of a project's list, open and done, in its order.
+    ListTasks {
+        /// `None`: the project of the session the agent runs in.
+        project: Option<ProjectId>,
+    },
     /// Add a task to a project's task list.
     AddTask {
         /// The task's text, which may have several lines.
@@ -78,6 +83,10 @@ pub enum Tool {
         /// session the agent runs in.
         project: Option<ProjectId>,
     },
+    /// Check a task off, as the user does with its box, or put it back to do.
+    CheckTask { task: TaskId, done: bool },
+    /// Take a task off its list, as the user does with its trash button.
+    RemoveTask { task: TaskId },
     /// What uses a part of a project, and what it uses, as the map of the
     /// project's code has it.
     ReadCodeMap {
@@ -193,7 +202,10 @@ pub(super) const OPEN_WORKTREE_SESSION: &str = "open_worktree_session";
 pub(super) const REMOVE_WORKTREE: &str = "remove_worktree";
 pub(super) const OPEN_FILE: &str = "open_file";
 const LIST_PROJECTS: &str = "list_projects";
+const LIST_TASKS: &str = "list_tasks";
 pub(super) const ADD_TASK: &str = "add_task";
+pub(super) const CHECK_TASK: &str = "check_task";
+const REMOVE_TASK: &str = "remove_task";
 pub(super) const READ_CODE_MAP: &str = "read_code_map";
 const SEARCH_CODE_MAP: &str = "search_code_map";
 pub(super) const SHOW_ON_CODE_MAP: &str = "show_on_code_map";
@@ -344,6 +356,27 @@ pub(crate) fn list() -> Value {
             "annotations": { "readOnlyHint": true, "openWorldHint": false },
         },
         {
+            "name": LIST_TASKS,
+            "title": "List tasks",
+            "description": "Lists the tasks of a project's task list in Terminal Rooster, in the list's order: \
+                each one's id, its text, whether it is done, and the session it is linked to, if it is. Call it to \
+                see what the user has noted to do, or for the id check_task and remove_task take. It lists the \
+                project of the session you run in, or the project given. A task linked to the session you run \
+                in has \"yours\": true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project": {
+                        "type": "integer",
+                        "description": "The project's id, from list_projects. Without it, the project of the \
+                            session you run in.",
+                    },
+                },
+                "additionalProperties": false,
+            },
+            "annotations": { "readOnlyHint": true, "openWorldHint": false },
+        },
+        {
             "name": ADD_TASK,
             "title": "Add task",
             "description": "Adds a task to a project's task list in Terminal Rooster, where the user keeps what \
@@ -373,6 +406,50 @@ pub(crate) fn list() -> Value {
                 "idempotentHint": false,
                 "openWorldHint": false,
             },
+        },
+        {
+            "name": CHECK_TASK,
+            "title": "Check task",
+            "description": "Checks a task off on its project's task list in Terminal Rooster, as the user does \
+                with its box; with done set to false, it puts the task back to do. Call it when you have \
+                finished the work a task on the list is for, or when the user asks. A task checked off stays on \
+                the list, among the done ones. The user is told, as of a task added.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "integer", "description": "The task's id, from list_tasks." },
+                    "done": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "false puts the task back to do.",
+                    },
+                },
+                "required": ["task"],
+                "additionalProperties": false,
+            },
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": false,
+            },
+        },
+        {
+            "name": REMOVE_TASK,
+            "title": "Remove task",
+            "description": "Takes a task off its project's task list in Terminal Rooster, as the user does with \
+                its trash button. It can't be brought back: call it when the user asks for a task to be \
+                removed, or for one you added by mistake. A task whose work is done is checked off with \
+                check_task instead. The user is told. It refuses while the user is editing the task.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": { "type": "integer", "description": "The task's id, from list_tasks." },
+                },
+                "required": ["task"],
+                "additionalProperties": false,
+            },
+            "annotations": { "destructiveHint": true, "idempotentHint": true, "openWorldHint": false },
         },
         {
             "name": READ_CODE_MAP,
@@ -601,7 +678,10 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
         REMOVE_WORKTREE => &["path", "discard_changes", "branch"],
         OPEN_FILE => &["path", "line"],
         LIST_PROJECTS => &[],
+        LIST_TASKS => &["project"],
         ADD_TASK => &["title", "project"],
+        CHECK_TASK => &["task", "done"],
+        REMOVE_TASK => &["task"],
         READ_CODE_MAP => &["place"],
         SEARCH_CODE_MAP => &["path", "query"],
         SHOW_ON_CODE_MAP => &["title", "places"],
@@ -647,6 +727,10 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
             Ok(Some(ProjectId(id)))
         }
     };
+    let task = || match args.get("task") {
+        None | Some(Value::Null) => Err(wrong("task", "given")),
+        Some(v) => Ok(TaskId(v.as_i64().ok_or_else(|| wrong("task", "a task id from list_tasks"))?)),
+    };
     match name {
         LIST_SESSIONS => Ok(Tool::ListSessions),
         CLOSE_SESSION => {
@@ -678,6 +762,15 @@ pub(crate) fn parse(name: &str, args: &Map<String, Value>) -> Result<Tool, Parse
             }
             Ok(Tool::AddTask { title, project: project()? })
         }
+        LIST_TASKS => Ok(Tool::ListTasks { project: project()? }),
+        CHECK_TASK => {
+            let done = match args.get("done") {
+                None | Some(Value::Null) => true,
+                Some(v) => v.as_bool().ok_or_else(|| wrong("done", "true or false"))?,
+            };
+            Ok(Tool::CheckTask { task: task()?, done })
+        }
+        REMOVE_TASK => Ok(Tool::RemoveTask { task: task()? }),
         OPEN_WORKTREE_SESSION => {
             // As the system writes it: `\` all through on Windows.
             let path: PathBuf = path("a folder")?.components().collect();
@@ -766,10 +859,10 @@ mod tests {
     fn every_listed_tool_parses() {
         let tools = list();
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        let sessions =
-            [LIST_SESSIONS, CLOSE_SESSION, OPEN_WORKTREE_SESSION, REMOVE_WORKTREE, OPEN_FILE, LIST_PROJECTS, ADD_TASK];
+        let sessions = [LIST_SESSIONS, CLOSE_SESSION, OPEN_WORKTREE_SESSION, REMOVE_WORKTREE, OPEN_FILE];
+        let tasks = [LIST_PROJECTS, LIST_TASKS, ADD_TASK, CHECK_TASK, REMOVE_TASK];
         let code = [READ_CODE_MAP, SEARCH_CODE_MAP, SHOW_ON_CODE_MAP, LINK_CODE, UNLINK_CODE, LIST_CODE_LINKS];
-        assert_eq!(names, [&sessions[..], &code].concat());
+        assert_eq!(names, [&sessions[..], &tasks, &code].concat());
         for t in tools.as_array().unwrap() {
             assert_eq!(t["inputSchema"]["type"], "object", "{t}");
             assert!(t["description"].as_str().is_some_and(|d| !d.contains("  ")), "{t}");
@@ -847,6 +940,55 @@ mod tests {
             );
         }
         assert_eq!(refused(json!({"title": "Fix the build", "session": 3})), "add_task takes no argument session.");
+    }
+
+    #[test]
+    fn calls_on_the_tasks_there_are() {
+        assert_eq!(parse("list_tasks", &Map::new()), Ok(Tool::ListTasks { project: None }));
+        assert_eq!(
+            parse("list_tasks", &args(json!({"project": 7}))),
+            Ok(Tool::ListTasks { project: Some(ProjectId(7)) })
+        );
+        // Checked off, unless done says otherwise.
+        assert_eq!(
+            parse("check_task", &args(json!({"task": 12}))),
+            Ok(Tool::CheckTask { task: TaskId(12), done: true })
+        );
+        assert_eq!(
+            parse("check_task", &args(json!({"task": 12, "done": false}))),
+            Ok(Tool::CheckTask { task: TaskId(12), done: false })
+        );
+        assert_eq!(parse("remove_task", &args(json!({"task": 12}))), Ok(Tool::RemoveTask { task: TaskId(12) }));
+
+        let refused = |name: &str, a: Value| match parse(name, &args(a)) {
+            Err(ParseError::Arguments(why)) => why,
+            other => panic!("{other:?}"),
+        };
+        for name in ["check_task", "remove_task"] {
+            assert_eq!(refused(name, json!({})), "task must be given.");
+            assert_eq!(refused(name, json!({"task": null})), "task must be given.");
+            for task in [json!("12"), json!(1.5), json!(true), json!("Fix the build")] {
+                assert_eq!(refused(name, json!({"task": task})), "task must be a task id from list_tasks.");
+            }
+        }
+        assert_eq!(refused("check_task", json!({"task": 12, "done": "yes"})), "done must be true or false.");
+        assert_eq!(refused("remove_task", json!({"task": 12, "done": true})), "remove_task takes no argument done.");
+        assert_eq!(
+            refused("list_tasks", json!({"project": "app"})),
+            "project must be a project id from list_projects."
+        );
+        assert_eq!(refused("list_tasks", json!({"done": true})), "list_tasks takes no argument done.");
+
+        // They name no text of the user's: logged whole, and they cross to
+        // the app as they are.
+        for tool in [
+            Tool::ListTasks { project: Some(ProjectId(4)) },
+            Tool::CheckTask { task: TaskId(12), done: false },
+            Tool::RemoveTask { task: TaskId(12) },
+        ] {
+            assert_eq!(format!("{:?}", tool.logged()), format!("{tool:?}"));
+            assert_eq!(serde_json::from_str::<Tool>(&serde_json::to_string(&tool).unwrap()).unwrap(), tool);
+        }
     }
 
     #[test]

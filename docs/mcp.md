@@ -1,6 +1,6 @@
 # Agents (MCP)
 
-Terminal Rooster has an MCP server, so coding agents can act on it. For example, an agent that has merged a worktree's branch can remove the worktree, and the sessions working in it close with it. An agent asked where a change is can open the file at that line for you to look at. One asked how something works can walk you through it on the project's [code map](features.md#code-map), place by place. An agent told to note something for later can add it to a project's tasks. And one that writes a request to another program can put that connection on the map.
+Terminal Rooster has an MCP server, so coding agents can act on it. For example, an agent that has merged a worktree's branch can remove the worktree, and the sessions working in it close with it. An agent asked where a change is can open the file at that line for you to look at. One asked how something works can walk you through it on the project's [code map](features.md#code-map), place by place. An agent told to note something for later can add it to a project's tasks, and one that finished a task on the list can check it off. And one that writes a request to another program can put that connection on the map.
 
 The server is **off by default**. While it is off, agents can't reach the app.
 
@@ -28,6 +28,7 @@ With **Settings → Integrations → Agents use it on their own** switched on, a
 - open a session for each sub-agent they start in a git worktree, with `open_worktree_session`;
 - remove a worktree whose branch they merged, unless you want it kept, with `remove_worktree`;
 - add a task for something you ask to be reminded of, or for work outside the task at hand, with `add_task`;
+- check a task on the project's list off once they finish its work, with `check_task`;
 - show you on the code map where something happens when you ask how it works, with `show_on_code_map`;
 - add connections the code doesn't show to the code map, with `link_code`;
 - check what uses a function before changing it, with `read_code_map`.
@@ -44,7 +45,10 @@ This goes into the MCP server's instructions and into the descriptions of those 
 | `remove_worktree` | Removes a linked git worktree the way **Worktrees → Remove** does (see [Worktrees](features.md#worktrees)). |
 | `open_file` | Shows you a file, at a line if the agent gives one, in the editor files open in (see [Files](features.md#files)). |
 | `list_projects` | Lists the projects: id, name, folder, and group. The project of the session the calling agent runs in is marked `"yours": true`. Archived projects aren't listed. |
+| `list_tasks` | Lists the tasks of a project's list: id, text, whether it is done, and the session it is linked to. |
 | `add_task` | Adds a task to a project's list (see [Tasks](features.md#tasks)). |
+| `check_task` | Checks a task off, or puts it back to do. |
+| `remove_task` | Removes a task from its list. |
 | `read_code_map` | Says what uses a folder, file, or function, and what it uses, from the project's open [code map](features.md#code-map). |
 | `search_code_map` | Finds functions, types, files, and folders on the open code map by name. |
 | `show_on_code_map` | Shows you places on the code map, numbered and with a note on each (see [below](#showing-places-on-the-map)). |
@@ -70,8 +74,17 @@ This goes into the MCP server's instructions and into the descriptions of those 
 
 - **Session:** The task is linked to no session. While **This session only** is checked in the **Tasks** tab, a task for the agent's own project is linked to the agent's session, as one typed there is linked to the session on screen: the tab then lists it with that session's tasks.
 - **Project:** Without `project`, the task goes to the project of the session the agent runs in, whichever project is on screen. With `project`, an id from `list_projects`, it goes to that project.
-- **Notification:** You are told as of other things agents do, as loudly as **Settings → Notifications** has it for agents (see [Notifications](notifications.md#tasks-added-by-agents)): the task goes in the list under the bell, and pops up in the window, or as a desktop notification while Terminal Rooster is in the background. **Show** on the pop-up, its entry under the bell, or a click on the desktop notification goes to the project and opens its **Tasks** tab.
+- **Notification:** You are told as of other things agents do, as loudly as **Settings → Notifications** has it for agents (see [Notifications](notifications.md#tasks-changed-by-agents)): the task goes in the list under the bell, and pops up in the window, or as a desktop notification while Terminal Rooster is in the background. **Show** on the pop-up, its entry under the bell, or a click on the desktop notification goes to the project and opens its **Tasks** tab.
 - **Refusals:** It refuses an archived project, and an id no project has. An agent that doesn't run in one of Terminal Rooster's terminals has to give `project`: the task doesn't go to the project on screen in its place.
+
+`list_tasks` lists the tasks of the project of the session the agent runs in, or of the project given as `project`, in the order of the list. Done tasks are listed too, whatever **Show done** and **This session only** are set to. A task linked to a session names it, and one linked to the agent's own session is marked `"yours": true`.
+
+`check_task` takes a task's id from `list_tasks` as `task`, and checks it off as its box in the **Tasks** tab does. With `done` set to `false` it puts the task back to do. A task checked off stays on the list, among the done ones.
+
+`remove_task` takes a task's id as `task`, and deletes the task as its trash button does. It can't be brought back. Agents are told to remove a task only when you ask, or one they added by mistake, and to check off a finished task instead.
+
+- **Notification:** You are told of each, as of a task added: the notification says what the agent did, with the task's first line.
+- **Refusals:** They refuse an id no task has, and a task of an archived project. `remove_task` refuses while you are editing the task, so what you typed isn't lost.
 
 ### Watching sub-agents
 

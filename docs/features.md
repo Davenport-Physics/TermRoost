@@ -195,7 +195,7 @@ Editing a task (the pencil, or double-click its text) opens its text in a box th
 - **Show done** lists finished tasks too. Projects without tasks to show aren't listed.
 - Linking a task to a session is done in the **Tasks** tab.
 
-With the [MCP server](mcp.md) on, an agent can add a task to a project's list too, for example when you tell it to note something for later. You are [notified](notifications.md#tasks-added-by-agents) as of other things agents do, and the notification leads to the project's tasks.
+With the [MCP server](mcp.md) on, an agent can read a project's list, add a task to it, for example when you tell it to note something for later, check a task off once its work is done, and remove one you ask it to. You are [notified](notifications.md#tasks-changed-by-agents) as of other things agents do, and the notification leads to the project's tasks.
 
 ## Notes
 

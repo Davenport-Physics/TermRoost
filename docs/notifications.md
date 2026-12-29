@@ -29,16 +29,16 @@ While there are new alerts, their count is also on Terminal Rooster's icon in th
 - **Windows:** `1` to `9`, then `9+`. Windows can hide these for all apps: **Settings → Personalization → Taskbar → Taskbar behaviors → Show badges on taskbar apps**.
 - **Linux:** In docks and taskbars that take a count from apps: KDE Plasma, Ubuntu's dock and Dash to Dock.
 
-## Tasks added by agents
+## Tasks changed by agents
 
-A task an agent adds to a project's list through the [MCP server](mcp.md) is an agent alert too, at the level set for agents. It has no terminal to mark:
+A task an agent adds to a project's list through the [MCP server](mcp.md), checks off, unchecks, or removes is an agent alert too, at the level set for agents. It has no terminal to mark:
 
 - **Subtle:** It goes in the list under the bell.
-- **Prominent:** It also pops up in the window, whichever session is on screen, with the task's first line and the project. A project has one such pop-up at a time, for the task added last. While Terminal Rooster is in the background it is a desktop notification instead.
+- **Prominent:** It also pops up in the window, whichever session is on screen, saying what the agent did, with the task's first line and the project. A project has one such pop-up at a time, for the latest change. While Terminal Rooster is in the background it is a desktop notification instead.
 
-**Show** on the pop-up, the entry under the bell, and a click on the desktop notification go to the project and open its **Tasks** tab, scrolled to the end, where new tasks are. A task linked to a session shows in that session. If **This session only** would leave the task out, it is unchecked. The keyboard stays with the terminal.
+**Show** on the pop-up, the entry under the bell, and a click on the desktop notification go to the project and open its **Tasks** tab, scrolled to the end, where new tasks are. A task linked to a session shows in that session. If **This session only** would leave the task out, it is unchecked, and if the task is done, **Show done** is checked. The keyboard stays with the terminal.
 
-The entry counts as seen once shown or dismissed, and goes when the task is deleted or its project is deleted or archived.
+The entry counts as seen once shown or dismissed. It goes when the task is deleted or its project is deleted or archived; for a task the agent removed, when the project is.
 
 ## How detection works
 

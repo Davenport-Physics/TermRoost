@@ -518,8 +518,10 @@ impl Conn {
 
     fn open_terminal(
         self: &Arc<Self>,
-        open: OpenTerminal,
+        mut open: OpenTerminal,
     ) -> Result<(Opened, ChannelReader, ChannelWriter), OpenError> {
+        // SSH gives the helper none: it is started without a terminal.
+        crate::set_term(&mut open.start.env, self.hello.os == "windows");
         self.open_channel(|channel| Request::OpenTerminal { channel, open: Box::new(open) })
     }
 

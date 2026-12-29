@@ -2333,8 +2333,7 @@ fn without_cargo_build_dirs(path: &std::ffi::OsStr, exe: &std::path::Path) -> Op
 
 fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {
     let mut env = HashMap::new();
-    #[cfg(not(windows))]
-    env.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    set_term(&mut env, cfg!(windows));
     env.insert("COLORTERM".to_owned(), "truecolor".to_owned());
     env.insert("TERM_PROGRAM".to_owned(), "terminalrooster".to_owned());
     // Antigravity (`agy`) probes OSC 7501 with `OSC 7501;?` before emitting
@@ -2345,6 +2344,17 @@ fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {
         env.insert("AGY_CLI_OSC7501".to_owned(), "on".to_owned());
     }
     env
+}
+
+/// Gives a terminal's environment the `TERM` for the computer its program
+/// runs on, which may not be this one. `windows`: that computer runs
+/// Windows, where programs know their terminal without it.
+pub(crate) fn set_term(env: &mut HashMap<String, String>, windows: bool) {
+    if windows {
+        env.remove("TERM");
+    } else {
+        env.insert("TERM".to_owned(), "xterm-256color".to_owned());
+    }
 }
 
 /// A command's name, line and folder as kept: trimmed, the folder relative
@@ -2581,6 +2591,19 @@ mod tests {
 
         let env = base_env_with(|k| k == "AGY_CLI_OSC7501");
         assert!(!env.contains_key("AGY_CLI_OSC7501"));
+    }
+
+    #[test]
+    fn term_is_for_the_computer_the_program_runs_on() {
+        let term = |env: &HashMap<String, String>| env.get("TERM").cloned();
+        let here = base_env_with(|_| false);
+        assert_eq!(term(&here).is_none(), cfg!(windows));
+        // Whatever this computer runs, its terminals may be on any other.
+        let (mut mac, mut windows) = (here.clone(), here);
+        set_term(&mut mac, false);
+        assert_eq!(term(&mac).as_deref(), Some("xterm-256color"));
+        set_term(&mut windows, true);
+        assert_eq!(term(&windows), None);
     }
 
     #[test]

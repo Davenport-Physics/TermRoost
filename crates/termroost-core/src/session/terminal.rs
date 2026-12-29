@@ -50,6 +50,11 @@ const DROPPED_ENDS_WITHIN: Duration = Duration::from_secs(5);
 const KEY_HIDDEN_AFTER: Duration = Duration::from_millis(150);
 /// The longest wait between attempts to reach a host again.
 const RECONNECT_MAX: Duration = Duration::from_secs(30);
+/// How long a host that needs a helper isn't asked again while there is none
+/// here for it. It may get one another way (see `remote::bootstrap`), but it
+/// is most likely being built, which keeps this computer busy: Windows' `ssh`
+/// started then may never answer.
+const HELPER_WAIT: Duration = Duration::from_secs(5 * 60);
 
 /// Size of the terminal grid and of one cell in pixels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -1871,13 +1876,19 @@ fn run_remote_link(session: &Arc<Session>, run: u64, plan: RemotePlan, link: &Ho
             Err(OpenError::Connect(why)) => {
                 if !retrying {
                     tracing::info!(pane = %shared.pane, host = host.name(), error = %why, "waiting for the host");
-                    notice(&format!("─── {why}; trying again ───"));
+                    notice(&format!("─── {} ───", why.waiting(host.name())));
                     retrying = true;
                 }
-                if !wait_unless_detached(link, wait) {
-                    return;
+                let until = Instant::now() + HELPER_WAIT;
+                loop {
+                    if !wait_for_host(link, &host, wait) {
+                        return;
+                    }
+                    wait = (wait * 2).min(RECONNECT_MAX);
+                    if host.up().is_some() || !why.stands() || Instant::now() >= until {
+                        break;
+                    }
                 }
-                wait = (wait * 2).min(RECONNECT_MAX);
                 continue;
             }
         };
@@ -1972,6 +1983,19 @@ fn wait_unless_detached(link: &HostLink, wait: Duration) -> bool {
             return false;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    !link.is_detached()
+}
+
+/// Like [`wait_unless_detached`], and no longer than until `host` is
+/// connected, if it isn't: something else may connect to it first.
+fn wait_for_host(link: &HostLink, host: &RemoteHost, wait: Duration) -> bool {
+    let until = Instant::now() + wait;
+    let was_up = host.up().is_some();
+    while Instant::now() < until && (was_up || host.up().is_none()) {
+        if !wait_unless_detached(link, Duration::from_millis(100)) {
+            return false;
+        }
     }
     !link.is_detached()
 }

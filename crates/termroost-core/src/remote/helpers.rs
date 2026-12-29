@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 use super::bootstrap::{self, Binary, system_of};
 use crate::session::shell::ShellCommand;
@@ -17,26 +18,37 @@ use crate::session::shell::ShellCommand;
 const SYSTEMS: [(&str, &str); 5] =
     [("linux", "x86_64"), ("linux", "aarch64"), ("macos", "x86_64"), ("macos", "aarch64"), ("windows", "x86_64")];
 
-/// The helpers found here; `None`: not looked for yet.
-static FOUND: Mutex<Option<Arc<Vec<Binary>>>> = Mutex::new(None);
+/// The helpers here, and the files they were found among; `None`: not looked
+/// for yet.
+static FOUND: Mutex<Option<Found>> = Mutex::new(None);
 
-/// The helpers this computer has, as they were found last.
-pub(crate) fn found() -> Arc<Vec<Binary>> {
-    let found = FOUND.lock().unwrap().clone();
-    found.unwrap_or_else(look_again)
+struct Found {
+    files: Vec<(PathBuf, Option<SystemTime>, u64)>,
+    helpers: Arc<Vec<Binary>>,
 }
 
-/// Looks for the helpers again: one may have been built since.
-pub(crate) fn look_again() -> Arc<Vec<Binary>> {
-    let found = Arc::new(bootstrap::find_binaries());
-    for b in found.iter() {
+/// The helpers this computer has. Reads them only when one was built since,
+/// or when they weren't looked for yet: they are some megabytes each.
+pub(crate) fn found() -> Arc<Vec<Binary>> {
+    let files = bootstrap::binary_files();
+    let mut last = FOUND.lock().unwrap();
+    if let Some(found) = last.as_ref().filter(|found| found.files == files) {
+        return found.helpers.clone();
+    }
+    let helpers = Arc::new(bootstrap::find_binaries());
+    for b in helpers.iter() {
         tracing::info!(binary = %b.path.display(), name = %b.name, os = %b.os, arch = %b.arch, "remote helper to copy");
     }
-    if found.is_empty() {
+    if helpers.is_empty() {
         tracing::info!("no remote helper to copy to hosts");
     }
-    *FOUND.lock().unwrap() = Some(found.clone());
-    found
+    *last = Some(Found { files, helpers: helpers.clone() });
+    helpers
+}
+
+/// Whether there is a helper here for a host that says it is `system`.
+pub(crate) fn is_here(system: &str) -> bool {
+    found().iter().any(|b| b.runs_on(system))
 }
 
 /// A kind of host, and whether there is a helper here for it.
@@ -50,10 +62,10 @@ pub struct Helper {
     pub can_build: bool,
 }
 
-/// Which hosts this computer has a helper for. Looks for them anew, reading
-/// each: not for the GUI thread.
+/// Which hosts this computer has a helper for. May read each: not for the GUI
+/// thread.
 pub fn for_hosts() -> Vec<Helper> {
-    let found = look_again();
+    let found = found();
     let sources = sources().is_some();
     let one = |(os, processor)| Helper {
         os,
@@ -125,7 +137,7 @@ pub fn build_command() -> Result<(ShellCommand, PathBuf), String> {
 }
 
 /// Whether the helpers are here, once [`build_command`] ran to its end.
-/// Reads each: not for the GUI thread.
+/// May read each: not for the GUI thread.
 pub fn built() -> Result<(), String> {
     match for_hosts().into_iter().find(|h| !h.here && h.can_build) {
         // Built, and left out for the version it speaks.
@@ -178,6 +190,8 @@ mod tests {
         }
         assert!(none_for("droplet", &format!("Linux {arch}")).contains("cargo xtask remote --setup"));
         assert!(none_for("droplet", "Linux riscv64").contains("on PATH there"));
+        // They are read once, while no file of theirs changes.
+        assert!(Arc::ptr_eq(&found(), &found()));
         // What a host is called means the same as what it said.
         assert_eq!(bootstrap::system_name("Darwin arm64"), "macOS arm64");
         for said in ["Darwin arm64", "Linux x86_64", "Windows AMD64", "MINGW64_NT-10.0-26100 x86_64"] {

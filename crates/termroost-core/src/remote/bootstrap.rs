@@ -75,6 +75,23 @@ impl NotStarted {
             NotStarted::NoHelper { system, why } => RemoteStatus::NoHelper { system, why },
         }
     }
+
+    /// What a terminal on `host` says while it waits to be connected.
+    pub fn waiting(&self, host: &str) -> String {
+        match self {
+            // Trying again does nothing about it: a build does.
+            NotStarted::NoHelper { system, .. } if helpers::can_build(system) => {
+                format!("{host} needs Terminal Rooster's helper for {system}, which isn't built yet; waiting for it")
+            }
+            _ => format!("{self}; trying again"),
+        }
+    }
+
+    /// Whether asking the host again would end the same way: what it lacks
+    /// is still to be built here.
+    pub fn stands(&self) -> bool {
+        matches!(self, NotStarted::NoHelper { system, .. } if helpers::can_build(system) && !helpers::is_here(system))
+    }
 }
 
 impl From<String> for NotStarted {
@@ -300,7 +317,7 @@ fn launch_in(
     timeout: Duration,
     copying: &mut Option<impl FnOnce()>,
 ) -> Result<Attempt, NotStarted> {
-    let mut all = helpers::found();
+    let all = helpers::found();
     let binaries: Vec<&Binary> = all.iter().filter(|b| dialect.can_start(b)).collect();
     // With no helper here for the hosts asked this way, one a host has on
     // its `PATH` is started right away.
@@ -312,10 +329,6 @@ fn launch_in(
         Started::Ended => return Ok(launch.refused(host)),
     };
     launch.kill();
-    if !all.iter().any(|b| b.runs_on(&system)) {
-        // Unless it was built since they were looked for.
-        all = helpers::look_again();
-    }
     let Some(binary) = all.iter().find(|b| b.runs_on(&system)) else {
         // None here for what the host turned out to be: one on its `PATH`.
         if !on_path {
@@ -677,13 +690,41 @@ pub(crate) fn system_name(said: &str) -> String {
 /// `terminalrooster-remote` next to this program, else this program itself,
 /// for a host like this computer.
 pub(crate) fn find_binaries() -> Vec<Binary> {
-    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
-    if let Some(path) = std::env::var_os(BINARY_ENV).filter(|p| !p.is_empty()) {
-        return Binary::new(PathBuf::from(path), os, arch, true).into_iter().collect();
+    if let Some(path) = named_binary() {
+        return Binary::new(path, std::env::consts::OS, std::env::consts::ARCH, true).into_iter().collect();
     }
+    let mut found: Vec<Binary> = Vec::new();
+    for (path, os, arch) in candidates() {
+        // The first for each system and processor.
+        if path.is_file() && !found.iter().any(|b| b.os == os && b.arch == arch) {
+            found.extend(Binary::new(path, os, arch, false));
+        }
+    }
+    found
+}
+
+/// What the files are [`find_binaries`] reads, without reading them: when
+/// each was written, and its size. It finds the same while this is the same.
+pub(crate) fn binary_files() -> Vec<(PathBuf, Option<std::time::SystemTime>, u64)> {
+    let paths = match named_binary() {
+        Some(path) => vec![path],
+        None => candidates().into_iter().map(|(path, ..)| path).collect(),
+    };
+    let file = |path: PathBuf| std::fs::metadata(&path).ok().map(|m| (path, m.modified().ok(), m.len()));
+    paths.into_iter().filter_map(file).collect()
+}
+
+/// The helper the user names, in place of those found.
+fn named_binary() -> Option<PathBuf> {
+    std::env::var_os(BINARY_ENV).filter(|p| !p.is_empty()).map(PathBuf::from)
+}
+
+/// Where helpers may be, with the system and processor each is for.
+fn candidates() -> Vec<(PathBuf, &'static str, &'static str)> {
+    let (os, arch) = (std::env::consts::OS, std::env::consts::ARCH);
     let Some(exe) = std::env::current_exe().ok() else { return Vec::new() };
     let Some(dir) = exe.parent() else { return Vec::new() };
-    let mut candidates: Vec<(PathBuf, &str, &str)> = Vec::new();
+    let mut candidates = Vec::new();
     let beside = dir.join(format!("{NAME}{}", std::env::consts::EXE_SUFFIX));
     // On Windows the helper next to this program is this build's: it comes
     // before one left in a target's folder. (For Linux a static build comes
@@ -722,14 +763,7 @@ pub(crate) fn find_binaries() -> Vec<Binary> {
     if cfg!(unix) {
         candidates.push((exe.clone(), os, arch));
     }
-    let mut found: Vec<Binary> = Vec::new();
-    for (path, os, arch) in candidates {
-        // The first for each system and processor.
-        if path.is_file() && !found.iter().any(|b| b.os == os && b.arch == arch) {
-            found.extend(Binary::new(path, os, arch, false));
-        }
-    }
-    found
+    candidates
 }
 
 /// Keeps a console program from opening a window of its own on Windows.
@@ -766,6 +800,18 @@ mod tests {
         assert!(check_host("-oProxyCommand=x").is_err());
         assert!(check_host("a b").is_err());
         assert!(check_host("").is_err());
+    }
+
+    #[test]
+    fn a_terminal_says_what_it_waits_for() {
+        // This test runs from the target folder, where helpers are built.
+        let system = format!("Linux {}", std::env::consts::ARCH);
+        let none = |system: &str| NotStarted::NoHelper { system: system.into(), why: "none here".into() };
+        let waits = none(&system).waiting("droplet");
+        assert!(waits.contains(&system) && waits.ends_with("waiting for it"), "{waits}");
+        // Nothing here makes that one; it may get on the host's `PATH`.
+        assert_eq!(none("Linux riscv64").waiting("droplet"), "none here; trying again");
+        assert_eq!(NotStarted::Failed("no route".into()).waiting("droplet"), "no route; trying again");
     }
 
     #[test]

@@ -215,6 +215,11 @@ impl RemoteHost {
     /// (here or on another thread). Unless `retry`, an attempt that failed
     /// a moment ago is not made again yet: its error comes back at once.
     pub(crate) fn conn(&self, retry: bool) -> Result<Arc<Conn>, String> {
+        self.try_conn(retry).map_err(|failed| failed.to_string())
+    }
+
+    /// [`Self::conn`], saying what kind of failure it was.
+    fn try_conn(&self, retry: bool) -> Result<Arc<Conn>, NotStarted> {
         let mut state = self.0.state.lock().unwrap();
         let deadline = Instant::now() + CONNECT_TIMEOUT * 2;
         // Another thread's attempt was waited for: its failure is this one's too.
@@ -230,7 +235,7 @@ impl RemoteHost {
                 State::Connecting | State::Copying => {
                     let left = deadline.saturating_duration_since(Instant::now());
                     if left.is_zero() {
-                        return Err(format!("still connecting to {}", self.0.name));
+                        return Err(format!("still connecting to {}", self.0.name).into());
                     }
                     waited = true;
                     state = self.0.changed.wait_timeout(state, left).unwrap().0;
@@ -238,7 +243,7 @@ impl RemoteHost {
                 State::Down { failed: Some(failed), since, .. }
                     if waited || (!retry && since.elapsed() < RETRY_AFTER) =>
                 {
-                    return Err(failed.to_string());
+                    return Err(failed.clone());
                 }
                 State::Down { .. } => break,
             }
@@ -263,7 +268,7 @@ impl RemoteHost {
             Ok(_) => RemoteStatus::Connected,
             Err(failed) => failed.status(),
         });
-        result.map_err(|failed| failed.to_string())
+        result
     }
 
     /// Lets SSH ask the user what it needs at the next attempt to connect,
@@ -406,7 +411,8 @@ impl RemoteHost {
         request: impl FnOnce(u32) -> Request,
     ) -> Result<(T, ChannelReader, ChannelWriter), String> {
         self.ready()?.open_channel(request).map_err(|e| match e {
-            OpenError::Connect(e) | OpenError::Failed(e) => e,
+            OpenError::Connect(e) => e.to_string(),
+            OpenError::Failed(e) => e,
             OpenError::Lost => format!("lost the connection to {}", self.0.name),
         })
     }
@@ -417,7 +423,7 @@ impl RemoteHost {
         &self,
         open: OpenTerminal,
     ) -> Result<(Opened, ChannelReader, ChannelWriter), OpenError> {
-        let conn = self.conn(true).map_err(OpenError::Connect)?;
+        let conn = self.try_conn(true).map_err(OpenError::Connect)?;
         conn.open_terminal(open)
     }
 }
@@ -427,7 +433,7 @@ impl RemoteHost {
 pub(crate) enum OpenError {
     /// The host could not be reached, or was too slow to answer: worth
     /// trying again later.
-    Connect(String),
+    Connect(NotStarted),
     /// The connection broke meanwhile: worth trying again.
     Lost,
     /// The host refused (no such shell, say).
@@ -548,7 +554,7 @@ impl Conn {
                     Err(CallError::Timeout(e)) => {
                         // It may still open there: it is closed then, as given up.
                         let _ = self.send(wire::CLOSE, &wire::channel(channel, &[]));
-                        OpenError::Connect(e)
+                        OpenError::Connect(e.into())
                     }
                     Ok(Err(e)) | Err(CallError::Failed(e)) => OpenError::Failed(e),
                     Ok(Ok(_)) => unreachable!("handled above"),

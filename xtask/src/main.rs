@@ -15,8 +15,9 @@
 //! of them. On Windows the one for Windows comes with the app's own build. On
 //! Linux without zig only the one for Linux on this processor is built, with
 //! `musl-gcc` (Debian/Ubuntu `musl-tools`), else `clang`; so are packages'.
-//! `--setup` installs what's missing first. Terminal Rooster runs this
-//! itself when a host needs a helper it doesn't have.
+//! `--setup` installs what's missing first; without it, `remote` ends with
+//! [`NOT_READY`] then. Terminal Rooster runs this itself when a host needs a
+//! helper it doesn't have.
 //!
 //! `setup` is in `setup.rs`. With no format, `package` builds the installer on
 //! Windows and the `.deb` and `.rpm` (`all`) elsewhere.
@@ -39,6 +40,11 @@ const APP_ID: &str = "io.github.Davenport_Physics.TerminalRooster";
 /// hicolor sizes shipped; each comes from `packaging/icons/terminalrooster-<size>.png`.
 const ICON_SIZES: [u32; 10] = [16, 24, 32, 48, 64, 96, 128, 192, 256, 512];
 
+/// What `remote` ends with when something it builds with isn't installed: it
+/// installs nothing unasked. Terminal Rooster asks then (`NOT_READY` in the
+/// core's `remote::helpers`).
+const NOT_READY: u8 = 3;
+
 type Result<T> = std::result::Result<T, String>;
 
 fn main() -> ExitCode {
@@ -51,8 +57,14 @@ fn main() -> ExitCode {
         ["package", "deb"] => package(true, false),
         ["package", "rpm"] => package(false, true),
         ["package", "windows"] => package_windows(),
-        ["remote"] => build_remote().map(drop),
-        ["remote", "--setup"] => setup::remote().and_then(|()| build_remote()).map(drop),
+        ["remote"] => match remote_tools() {
+            Ok(zig) => build_remote(zig).map(drop),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(NOT_READY);
+            }
+        },
+        ["remote", "--setup"] => setup::remote().and_then(|()| remote_tools()).and_then(build_remote).map(drop),
         _ => {
             eprintln!("usage: cargo xtask setup [--check]");
             eprintln!("       cargo xtask package [deb|rpm|all|windows]");
@@ -163,7 +175,7 @@ fn package_windows() -> Result<()> {
 
     run(cargo().args(["build", "--release", "--locked", "-p", "termroost-iced"]))?;
     let helper = build_windows_remote()?;
-    let others = build_remote()?;
+    let others = build_remote(remote_tools()?)?;
 
     let dist = root.join("dist");
     std::fs::create_dir_all(&dist).map_err(|e| e.to_string())?;
@@ -272,24 +284,35 @@ fn systems() -> Vec<System> {
     SYSTEMS.into_iter().filter(|s| !(cfg!(windows) && s.os == "windows")).collect()
 }
 
-/// Builds the helpers for SSH hosts (see the module docs).
-fn build_remote() -> Result<Vec<Helper>> {
+/// The zig [`build_remote`] builds with, or what is missing for it to build.
+/// `None`: there is none, on Linux, which has a compiler for its own.
+fn remote_tools() -> Result<Option<PathBuf>> {
     let zig = setup::zig().filter(|_| setup::has_zigbuild());
-    let Some(zig) = zig else {
-        if cfg!(target_os = "linux") {
-            eprintln!("without zig and cargo-zigbuild, only the helper for Linux on this processor is built");
-            return build_own_linux().map(|helper| vec![helper]);
+    let systems = match &zig {
+        Some(_) => systems(),
+        None if cfg!(target_os = "linux") => own_linux().into_iter().collect(),
+        None => {
+            return Err("building the helpers for other computers here needs zig and cargo-zigbuild; \
+                        run: cargo xtask remote --setup"
+                .into());
         }
-        return Err("building the helpers for other computers here needs zig and cargo-zigbuild; \
-                    run: cargo xtask remote --setup"
-            .into());
+    };
+    systems.iter().try_for_each(|system| require_target(system.target))?;
+    Ok(zig)
+}
+
+/// Builds the helpers for SSH hosts (see the module docs), with what
+/// [`remote_tools`] found.
+fn build_remote(zig: Option<PathBuf>) -> Result<Vec<Helper>> {
+    let Some(zig) = zig else {
+        eprintln!("without zig and cargo-zigbuild, only the helper for Linux on this processor is built");
+        return build_own_linux().map(|helper| vec![helper]);
     };
     let systems = systems();
     let mut build = cargo();
     build.args(["zigbuild", "--release", "--locked", "-p", "termroost-remote"]);
     // For all at once: cargo builds them side by side.
     for system in &systems {
-        require_target(system.target)?;
         build.args(["--target", system.target]);
     }
     if !cfg!(target_os = "macos") {
@@ -307,11 +330,15 @@ fn build_remote() -> Result<Vec<Helper>> {
     Ok(systems.into_iter().map(Helper::built).collect())
 }
 
+/// Linux on this processor.
+fn own_linux() -> Option<System> {
+    SYSTEMS.into_iter().find(|s| s.os == "linux" && s.processor == std::env::consts::ARCH)
+}
+
 /// Builds the static helper for Linux on this processor, on Linux, with its
 /// own compiler.
 fn build_own_linux() -> Result<Helper> {
-    let own = |s: &System| s.os == "linux" && s.processor == std::env::consts::ARCH;
-    let system = SYSTEMS.into_iter().find(own).ok_or("there is no helper for this processor")?;
+    let system = own_linux().ok_or("there is no helper for this processor")?;
     let triple = system.target;
     require_target(triple)?;
     let on_path = |tool: &str| Command::new(tool).arg("--version").output().is_ok_and(|o| o.status.success());

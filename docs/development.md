@@ -69,7 +69,9 @@ cargo xtask remote --setup    # installs what is missing first
 cargo xtask remote            # only builds, and says what is missing
 ```
 
-They are built with [zig](https://ziglang.org) and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), as the bundled SQLite needs a C compiler and linker for each system. `--setup` installs both (zig with winget or Homebrew) and the Rust targets. The app runs the same command when you click **Build the helper** for a host, or **Build** in **Settings → Remote hosts**; it can while it runs from this repository's `target/`.
+They are built with [zig](https://ziglang.org) and [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild), as the bundled SQLite needs a C compiler and linker for each system. `--setup` installs both (zig with winget or Homebrew) and the Rust targets. While the app runs from this repository's `target/`, it runs `cargo xtask remote` itself, once, when a host needs a helper it doesn't have; that ends with code 3 if something is missing. It runs it with `--setup` when you click **Build the helper** for a host, or **Build** in **Settings → Remote hosts**.
+
+A helper says in its file which version of the protocol it speaks (`VERSION` in the core's `remote/wire.rs`), and the app passes over those that speak another. Raise it when a message changes, and also for a fix in the helper itself: otherwise a helper built before the fix stays in use.
 
 - **On Linux**, install zig yourself: not every distribution packages it. Without it, only the helper for Linux on this processor is built, with `musl-tools` or clang (xtask then uses this system's headers). The packages bring only that one.
 - **For macOS** zig has no frameworks. `xtask/macos-stubs` names the functions the helper uses of three of them, which is all the linker needs. If a new dependency uses another, the link fails with `undefined symbol: _Name`: add the name there. On a Mac, Apple's own are used.

@@ -1,9 +1,10 @@
 //! The helpers Terminal Rooster copies to SSH hosts. One built from its
-//! sources may have only its own system's: the others are built from here,
-//! after installing what that takes, wherever a host turns out to need one,
-//! or in Settings. The build runs in a terminal shown there.
+//! sources may have only its own system's, and none of its version once it is
+//! updated: the others are built from here as soon as a host turns out to need
+//! one. Where something has to be installed for that, the user is asked first,
+//! there or in Settings. The build runs in a terminal shown there.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use iced::widget::{column, container, operation, row, space, text};
 use iced::{Alignment, Element, Length, Task};
@@ -34,11 +35,22 @@ const TAKES: &str = if cfg!(target_os = "linux") {
 /// What Settings says they are.
 pub(crate) const HELPERS: &str = "Copied to another computer when you connect to it.";
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Helpers {
     /// Which there are; `None` until looked at.
     known: Option<Vec<Helper>>,
     build: Build,
+    /// Building was tried since this program started: from then on, it is
+    /// for the user to say when.
+    tried: bool,
+    /// What builds them ([`helpers::build_command`]; tests have another).
+    command: fn(bool) -> Result<(ShellCommand, PathBuf), String>,
+}
+
+impl Default for Helpers {
+    fn default() -> Helpers {
+        Helpers { known: None, build: Build::Idle, tried: false, command: helpers::build_command }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -98,8 +110,11 @@ impl App {
                     return Task::none();
                 }
                 self.close_build();
-                match helpers::build_command() {
-                    Ok((command, dir)) => return self.run_build(command, &dir),
+                match (self.helpers.command)(true) {
+                    Ok((command, dir)) => {
+                        // It gets the keyboard: it may ask something as it installs.
+                        return operation::focus(terminal_view::widget_id(self.run_build(command, &dir)));
+                    }
                     Err(e) => self.helpers.build = Build::Failed(e, None),
                 }
             }
@@ -119,13 +134,26 @@ impl App {
         Task::none()
     }
 
-    /// Runs `command` in `dir`, in a terminal that gets the keyboard.
-    fn run_build(&mut self, command: ShellCommand, dir: &Path) -> Task<Message> {
+    /// A host that is `system` needs a helper this computer lacks: builds it,
+    /// if it can be and that wasn't tried yet. Nothing is installed for it.
+    pub(crate) fn build_missing(&mut self, system: &str) {
+        if self.helpers.tried || !helpers::can_build(system) {
+            return;
+        }
+        if let Ok((command, dir)) = (self.helpers.command)(false) {
+            tracing::info!(system, "building the helpers for remote hosts");
+            self.run_build(command, &dir);
+        }
+    }
+
+    /// Runs `command` in `dir`, in a terminal.
+    fn run_build(&mut self, command: ShellCommand, dir: &Path) -> PaneId {
         // One that can't start says why in its terminal, and ends (see `build_exited`).
         let terminal = self.core.open_program_terminal(dir, command, Vec::new(), GridSize::default());
-        let id = terminal_view::widget_id(terminal.pane());
+        let pane = terminal.pane();
         self.helpers.build = Build::Running(terminal);
-        operation::focus(id)
+        self.helpers.tried = true;
+        pane
     }
 
     /// Lets go of the last build, and its terminal.
@@ -139,6 +167,11 @@ impl App {
     pub(crate) fn build_exited(&mut self, pane: PaneId, code: Option<i32>) -> Option<Task<Message>> {
         if !matches!(&self.helpers.build, Build::Running(terminal) if terminal.pane() == pane) {
             return None;
+        }
+        if code == Some(helpers::NOT_READY) {
+            // Something has to be installed: that is offered.
+            self.close_build();
+            return Some(Task::none());
         }
         if code != Some(0) {
             // Its terminal says why.
@@ -265,6 +298,8 @@ fn build_button<'a>(label: &'a str) -> Element<'a, Message> {
 mod tests {
     use std::time::{Duration, Instant};
 
+    use termroost_core::Event;
+
     use super::*;
     use crate::connections::tests::{app_in, shot, shot_of, shows, simulator_of};
 
@@ -356,6 +391,68 @@ mod tests {
         wait_until(&mut app, |app| !app.helpers.is_building());
         assert!(matches!(&app.helpers.build, Build::Failed(why, Some(_)) if why == "The build failed."));
         assert!(says(&app, "failed to start no-such-program-here"));
+    }
+
+    /// What a host that needs a helper for `system` has the app do.
+    fn needs_helper(app: &mut App, system: &str) {
+        let status = RemoteStatus::NoHelper { system: system.into(), why: "none here".into() };
+        let _ = app.update(Message::Core(Event::Remote { host: "box".into(), status }));
+    }
+
+    /// A build that goes on until it is told something, which it ends with.
+    /// Asked for by the user, it says so.
+    fn told(setup: bool) -> Result<(ShellCommand, PathBuf), String> {
+        let line = match (cfg!(windows), setup) {
+            (true, false) => "echo By itself&& set /p told=&& call exit %^told%",
+            (true, true) => "echo Asked for&& set /p told=&& call exit %^told%",
+            (false, false) => "echo By itself; read told; exit $told",
+            (false, true) => "echo Asked for; read told; exit $told",
+        };
+        let (program, flag) = if cfg!(windows) { ("cmd", "/c") } else { ("sh", "-c") };
+        Ok((ShellCommand { program: program.into(), args: vec![flag.into(), line.into()] }, std::env::temp_dir()))
+    }
+
+    fn tell(app: &App, code: i32) {
+        let Build::Running(terminal) = &app.helpers.build else { panic!("{:?}", app.helpers.build) };
+        terminal.write(format!("{code}\r"));
+    }
+
+    #[test]
+    fn a_missing_helper_is_built_by_itself_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        app.helpers.command = told;
+        needs_helper(&mut app, "Linux riscv64");
+        assert!(!app.helpers.has_build(), "there is none for that");
+        needs_helper(&mut app, "Linux x86_64");
+        wait_until(&mut app, |app| says(app, "By itself"));
+        // The host is tried again meanwhile, and lacks it still.
+        needs_helper(&mut app, "Linux x86_64");
+        assert!(says(&app, "By itself"));
+        // What failed isn't built over and over: the user says when.
+        tell(&app, 1);
+        wait_until(&mut app, |app| !app.helpers.is_building());
+        needs_helper(&mut app, "Linux x86_64");
+        assert!(matches!(&app.helpers.build, Build::Failed(why, Some(_)) if why == "The build failed."));
+        let _ = app.update(msg(HelpersMsg::Build));
+        wait_until(&mut app, |app| says(app, "Asked for"));
+    }
+
+    #[test]
+    fn nothing_is_installed_unasked() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app_in(dir.path());
+        app.helpers.command = told;
+        needs_helper(&mut app, "Linux x86_64");
+        wait_until(&mut app, |app| says(app, "By itself"));
+        tell(&app, helpers::NOT_READY);
+        wait_until(&mut app, |app| !app.helpers.is_building());
+        // Back to the offer, which says what is installed.
+        assert!(app.helper_build().is_none());
+        needs_helper(&mut app, "Linux x86_64");
+        assert!(!app.helpers.has_build());
+        let _ = app.update(msg(HelpersMsg::Build));
+        wait_until(&mut app, |app| says(app, "Asked for"));
     }
 
     #[test]

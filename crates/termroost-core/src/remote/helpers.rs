@@ -3,8 +3,9 @@
 //!
 //! Packages bring theirs. Terminal Rooster built from its sources has the
 //! one for its own system; the others are built with `cargo xtask remote`,
-//! which the front end can run from here: with `--setup` it first installs
-//! what that needs (zig, cargo-zigbuild and Rust's targets).
+//! which the front end can run from here: by itself where all it needs is
+//! installed, and with `--setup`, when the user says so, to install that
+//! first (zig, cargo-zigbuild and Rust's targets).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -17,6 +18,10 @@ use crate::session::shell::ShellCommand;
 /// [`std::env::consts`] names them.
 const SYSTEMS: [(&str, &str); 5] =
     [("linux", "x86_64"), ("linux", "aarch64"), ("macos", "x86_64"), ("macos", "aarch64"), ("windows", "x86_64")];
+
+/// What `cargo xtask remote` ends with when something would have to be
+/// installed first (`NOT_READY` in xtask).
+pub const NOT_READY: i32 = 3;
 
 /// The helpers here, and the files they were found among; `None`: not looked
 /// for yet.
@@ -128,11 +133,12 @@ pub(crate) fn none_for(host: &str, system: &str) -> String {
 }
 
 /// What builds the helpers for other computers from this program's sources,
-/// after installing what that needs, and the folder to run it in. Takes
-/// minutes the first time. [`built`] says what came of it.
-pub fn build_command() -> Result<(ShellCommand, PathBuf), String> {
+/// and the folder to run it in. Takes minutes the first time. [`built`] says
+/// what came of it. `setup`: it installs what is missing for that first;
+/// otherwise it ends with [`NOT_READY`] if something is.
+pub fn build_command(setup: bool) -> Result<(ShellCommand, PathBuf), String> {
     let sources = sources().ok_or("Terminal Rooster's sources aren't on this computer")?;
-    let args = ["xtask", "remote", "--setup"].map(str::to_owned).to_vec();
+    let args = ["xtask", "remote"].into_iter().chain(setup.then_some("--setup")).map(str::to_owned).collect();
     Ok((ShellCommand { program: cargo().to_string_lossy().into_owned(), args }, sources.to_path_buf()))
 }
 
@@ -202,9 +208,10 @@ mod tests {
     #[test]
     fn the_helpers_are_built_in_the_sources() {
         // This test runs from the target folder.
-        let (command, dir) = build_command().unwrap();
+        let (command, dir) = build_command(true).unwrap();
         assert!(command.program.contains("cargo"), "{}", command.program);
         assert_eq!(command.args, ["xtask", "remote", "--setup"]);
+        assert_eq!(build_command(false).unwrap().0.args, ["xtask", "remote"], "installs nothing");
         assert!(dir.join("xtask/src/main.rs").is_file(), "{}", dir.display());
     }
 }

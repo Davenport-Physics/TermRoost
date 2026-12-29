@@ -1705,6 +1705,9 @@ impl App {
                             // What the host's sessions stand at in git, now that it can be asked.
                             return self.read_git();
                         }
+                        if let RemoteStatus::NoHelper { system, .. } = &status {
+                            self.build_missing(system);
+                        }
                     }
                     Event::UsagesListed(pane) => return self.usages_listed(pane),
                     // It goes on by itself when its sub-agents report back.

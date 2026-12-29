@@ -24,10 +24,11 @@ use crate::session::GridSize;
 /// and break the connection. (Base64 makes file contents a third larger.)
 pub(crate) const MAX_RESPONSE: usize = 48 << 20;
 
-/// Changes whenever a message changes. Both ends are the same build (the
-/// remote helper is copied from this one), so this only guards against an
-/// old helper found on the host, or left here by an earlier build (see
-/// [`SPEAKS`]).
+/// Changes whenever a message changes, and when helpers built before should
+/// be replaced for another reason, such as a fix in them. Both ends are the
+/// same build (the remote helper is copied from this one), so this only
+/// guards against an old helper found on the host, or left here by an
+/// earlier build (see [`SPEAKS`]).
 pub(crate) const VERSION: u32 = 9;
 
 /// Says in the helper's file which [`VERSION`] it speaks, so that one built

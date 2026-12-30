@@ -87,6 +87,15 @@ pub(crate) struct Welcome {
     /// `None`: it didn't, or the helper is of a version that doesn't tell.
     #[serde(default)]
     pub key: Option<Said>,
+    /// ConPTY's clear of the screen as it starts has gone by: the next one is
+    /// a program's. A busy computer can take so long for it that the client
+    /// is there first. A helper of a version that doesn't tell waited for it.
+    #[serde(default = "yes")]
+    pub cleared: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

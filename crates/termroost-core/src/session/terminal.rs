@@ -2053,6 +2053,7 @@ fn read_host(
     let mut parser: Processor = Processor::new();
     let mut scanner = OscScanner::new(shared.remote.get().is_some());
     let mut signals = Vec::new();
+    let mut cleared = welcome.as_ref().is_none_or(|w| w.cleared);
     // The size the term was made at, until the screen that fills it comes.
     let mut screen = match welcome {
         Some(w) => Some(take_welcome(session, &w)),
@@ -2092,6 +2093,7 @@ fn read_host(
                 tracing::info!(pane = %shared.pane, "terminal shown here again");
                 // Nothing half-read of the old screen carries over.
                 parser = Processor::new();
+                cleared = welcome.cleared;
                 screen = Some(take_welcome(session, &welcome));
             }
             proto::OUTPUT => {
@@ -2116,9 +2118,8 @@ fn read_host(
                         resize_grid(&mut term, now);
                     }
                     if std::mem::take(&mut restored) && cfg!(windows) && term.grid().history_size() > 0 {
-                        // ConPTY's own clear went by in the helper.
                         let mut pin = shared.pin.lock().unwrap();
-                        *pin = Pin::On { follow: true, cleared: true, end: 0 };
+                        *pin = Pin::On { follow: true, cleared, end: 0 };
                         apply_pin(&mut term, &mut pin, false);
                         *shared.earlier.lock().unwrap() = Some(term.grid().history_size());
                     }
@@ -2459,6 +2460,44 @@ mod tests {
             assert!(shown.find("from before") < shown.find("from now"), "{shown}");
             assert!(!t.is_restoring());
             t.shutdown();
+        }
+    }
+
+    /// A busy computer can start a program so slowly that ConPTY's clear of
+    /// the screen comes once the helper's terminal shows here.
+    #[cfg(windows)]
+    #[test]
+    fn earlier_output_stays_when_conpty_clears_late() {
+        use super::*;
+
+        /// What a helper sends, all of it there already.
+        struct Sent(std::io::Cursor<Vec<u8>>);
+        impl std::io::Read for Sent {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Duplex for Sent {
+            fn set_read_timeout(&self, _: Option<Duration>) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Of a clear that comes after ConPTY's own, the program meant it.
+        for (cleared, stays) in [(false, true), (true, false)] {
+            let (events, _rx) = async_channel::unbounded();
+            let size = GridSize { cols: 40, rows: 6, cell_width: 1, cell_height: 1 };
+            let t = TerminalHandle::new(PaneId(1), events, Default::default(), 1000, size, Default::default());
+            let mut sent = Vec::new();
+            proto::write_frame(&mut sent, proto::OUTPUT, b"from before\r\n\x1b[2J\x1b[H").unwrap();
+            proto::write_frame(&mut sent, proto::OUTPUT, b"\x1b[2J\x1b[H$ ").unwrap();
+            let reader = FrameReader::new(Box::new(Sent(std::io::Cursor::new(sent))) as Box<dyn Duplex>);
+            let (version, key) = (proto::VERSION, None);
+            let welcome = Welcome { version, shell_pid: 1, title: None, status_busy: false, cwd: None, key, cleared };
+            read_host(&t.0, 1, reader, &HostLink::new().0, Some(welcome), true);
+            let shown = t.with_content(|c| c.text());
+            assert!(shown.contains('$'), "{shown}");
+            assert_eq!(shown.contains("from before"), stays, "cleared: {cleared}, {shown}");
         }
     }
 

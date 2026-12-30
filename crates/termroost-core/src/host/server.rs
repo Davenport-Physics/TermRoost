@@ -32,7 +32,8 @@ use crate::session::{GridSize, snapshot};
 const LINGER: Duration = Duration::from_secs(24 * 60 * 60);
 /// How long a client has to say hello.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a new helper waits for ConPTY to clear the screen as it starts.
+/// How long clients are kept waiting for ConPTY to clear the screen as it
+/// starts.
 const STARTUP_CLEAR_WAIT: Duration = Duration::from_secs(2);
 
 /// Runs a helper: reads its [`Spec`] from standard input, starts the program
@@ -144,6 +145,8 @@ struct Shared {
     /// How far the shell last said it is with asking for an API key.
     key: Mutex<Option<Said>>,
     size: Mutex<GridSize>,
+    /// See [`Welcome::cleared`]. Set with the term locked.
+    cleared: AtomicBool,
 }
 
 impl Shared {
@@ -193,6 +196,7 @@ fn run(spec: Spec) -> io::Result<()> {
         cwd: Mutex::new(None),
         key: Mutex::new(None),
         size: Mutex::new(spec.size),
+        cleared: AtomicBool::new(!cfg!(windows)),
     });
     let config = term::Config { scrolling_history: spec.scrollback_lines, ..Default::default() };
     let mut term = Term::new(config, &spec.size, Listener(shared.clone()));
@@ -311,6 +315,7 @@ fn show(hub: &Hub, term: &mut Term<Listener>, clients: &mut Clients, client: Cli
         status_busy: hub.shared.status_busy.load(Ordering::Acquire),
         cwd: hub.shared.cwd.lock().unwrap().clone(),
         key: *hub.shared.key.lock().unwrap(),
+        cleared: hub.shared.cleared.load(Ordering::Acquire),
     };
     client.send(proto::WELCOME, serde_json::to_vec(&welcome).unwrap_or_default());
     client.send(proto::OUTPUT, snapshot::serialize_state(term));
@@ -341,7 +346,7 @@ enum Ending {
 /// Moves bytes between the PTY and the screen copy (and the attached client)
 /// until the program ends. Calls `ready` once clients may attach: on
 /// Windows after ConPTY's clear of the screen as it starts, so a client
-/// never sees it (see `Pin`).
+/// sees it only if it takes long (see [`Welcome::cleared`]).
 fn pump(
     pty: &mut Pty,
     hub: &Hub,
@@ -358,11 +363,9 @@ fn pump(
     let mut events = Events::new();
     let mut buf = vec![0u8; 64 * 1024];
     let mut pending: VecDeque<u8> = VecDeque::new();
-    // Without a clear by then, it isn't coming.
-    let ready_by = Instant::now() + if cfg!(windows) { STARTUP_CLEAR_WAIT } else { Duration::ZERO };
-    let mut cleared = false;
+    let ready_by = Instant::now() + STARTUP_CLEAR_WAIT;
     let ending = loop {
-        if ready.is_some() && (cleared || Instant::now() >= ready_by) {
+        if ready.is_some() && (hub.shared.cleared.load(Ordering::Acquire) || Instant::now() >= ready_by) {
             ready.take().expect("checked")()?;
         }
         // A synchronized update (DEC mode 2026) shows at the latest by then.
@@ -389,9 +392,8 @@ fn pump(
         if end {
             break Ok(Ending::Ended);
         }
-        match read_output(pty, hub, &mut parser, &mut scanner, &mut signals, &mut buf) {
-            Ok(clear) => cleared |= clear,
-            Err(e) => break Err(e),
+        if let Err(e) = read_output(pty, hub, &mut parser, &mut scanner, &mut signals, &mut buf) {
+            break Err(e);
         }
         if let Err(e) = write_input(pty, &mut pending) {
             break Err(e);
@@ -414,7 +416,6 @@ fn pump(
 }
 
 /// Reads what the program wrote, into the screen copy and to the client.
-/// Returns whether that cleared the screen.
 fn read_output(
     pty: &mut Pty,
     hub: &Hub,
@@ -422,20 +423,18 @@ fn read_output(
     scanner: &mut OscScanner,
     signals: &mut Vec<Signal>,
     buf: &mut [u8],
-) -> io::Result<bool> {
-    let mut cleared = false;
+) -> io::Result<()> {
     loop {
         let n = match pty.reader().read(buf) {
             // Nothing more for now (Windows), or the end (the exit follows).
-            Ok(0) => return Ok(cleared),
+            Ok(0) => return Ok(()),
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return Ok(cleared),
+            Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted) => return Ok(()),
             // Linux reports a hung-up PTY so; the exit follows.
             #[cfg(target_os = "linux")]
-            Err(e) if e.raw_os_error() == Some(5) => return Ok(cleared),
+            Err(e) if e.raw_os_error() == Some(5) => return Ok(()),
             Err(e) => return Err(e),
         };
-        cleared |= buf[..n].windows(4).any(|w| w == b"\x1b[2J");
         // Both locked: a client attaching gets either the screen before
         // these bytes and then the bytes, or the screen after them.
         let mut term = hub.term.lock().unwrap();
@@ -447,6 +446,7 @@ fn read_output(
                 }
                 Signal::StatusQuery => hub.shared.reply(osc::STATUS_QUERY_REPLY.to_vec()),
                 Signal::Cwd(cwd) => *hub.shared.cwd.lock().unwrap() = Some(cwd),
+                Signal::Cleared => hub.shared.cleared.store(true, Ordering::Release),
                 Signal::UserVar { name, value } if name == crate::agent::key::USER_VAR => {
                     if let Some(said) = Said::parse(&value) {
                         key_is(hub, said);
@@ -628,6 +628,7 @@ fn attach(hub: &Hub, client: Client, steal: bool) -> bool {
             status_busy: false,
             cwd: hub.shared.cwd.lock().unwrap().clone(),
             key: None,
+            cleared: hub.shared.cleared.load(Ordering::Acquire),
         };
         client.send(proto::WELCOME, serde_json::to_vec(&welcome).unwrap_or_default());
         client.send(proto::OUTPUT, snapshot::serialize_state(&term));

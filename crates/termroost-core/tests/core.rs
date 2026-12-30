@@ -1787,6 +1787,15 @@ fn leaving_a_folder_frees_it_for_deletion() {
     std::fs::remove_dir_all(&worktree).unwrap();
 }
 
+/// A shell that leaves a file in the folder it starts in, named after its
+/// terminal. (`%RANDOM%` would not tell two apart: it is the same in every
+/// `cmd` that starts within the same second.)
+const LEAVES_A_MARK: &str = if cfg!(windows) {
+    "cmd /c \"type nul > started-%TERMINALROOSTER_PANE_ID%.mark & more\""
+} else {
+    "sh -c \"touch started-$TERMINALROOSTER_PANE_ID.mark; exec cat\""
+};
+
 /// Closing the sessions of a folder never shows one of them on the way:
 /// a session not started yet would start its terminals there just as the
 /// folder goes, and (on Windows) a shell closed while it starts keeps
@@ -1798,12 +1807,6 @@ fn leaving_a_folder_starts_none_of_its_sessions() {
     let worktree = dir.path().join("app-wt");
     std::fs::create_dir_all(&project_dir).unwrap();
     std::fs::create_dir_all(&worktree).unwrap();
-    // Each shell leaves a mark where it starts.
-    let shell = if cfg!(windows) {
-        "cmd /c \"type nul > started-%RANDOM%%RANDOM%.mark & more\""
-    } else {
-        "sh -c \"touch started-$$.mark; exec cat\""
-    };
     let marks = || {
         std::fs::read_dir(&worktree)
             .unwrap()
@@ -1812,7 +1815,7 @@ fn leaving_a_folder_starts_none_of_its_sessions() {
     };
     let (project, shown, other) = {
         let mut core = open(dir.path());
-        core.dispatch(Command::SetDefaultShell(Some(shell.into()))).unwrap();
+        core.dispatch(Command::SetDefaultShell(Some(LEAVES_A_MARK.into()))).unwrap();
         let Outcome::Project(project) = core
             .dispatch(Command::CreateProject {
                 name: "p".into(),
@@ -1864,12 +1867,6 @@ fn deleting_all_tabs_keeps_the_project() {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("app");
     std::fs::create_dir_all(&project_dir).unwrap();
-    // Each shell leaves a mark where it starts.
-    let shell = if cfg!(windows) {
-        "cmd /c \"type nul > started-%RANDOM%%RANDOM%.mark & more\""
-    } else {
-        "sh -c \"touch started-$$.mark; exec cat\""
-    };
     let marks = || std::fs::read_dir(&project_dir).unwrap().count();
     let wait_for_marks = |n: usize| {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -1880,7 +1877,7 @@ fn deleting_all_tabs_keeps_the_project() {
     };
     let (project, other, task, note) = {
         let mut core = open(dir.path());
-        core.dispatch(Command::SetDefaultShell(Some(shell.into()))).unwrap();
+        core.dispatch(Command::SetDefaultShell(Some(LEAVES_A_MARK.into()))).unwrap();
         let mut new = |name: &str, working_dir: &std::path::Path| {
             let cmd =
                 Command::CreateProject { name: name.into(), working_dir: working_dir.into(), shell: None, host: None };

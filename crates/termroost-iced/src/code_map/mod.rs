@@ -50,9 +50,6 @@ use whole::{Aim, Look, Stop};
 
 /// How often a map that isn't complete asks on, and shows what is new.
 pub const TICK: Duration = Duration::from_millis(400);
-/// How long after an agent asks what the map says it is told: what it wrote
-/// just before has to be read first.
-const READ_AFTER: Duration = Duration::from_millis(700);
 /// The longest an agent waits for a map that is still being made.
 const READ_WITHIN: Duration = Duration::from_secs(40);
 /// How long a map that isn't on screen is kept up to date after an agent
@@ -173,6 +170,10 @@ struct Reader {
     call: Call,
     asked: Asked,
     since: Instant,
+    /// The scanner's look that has what was written before (see
+    /// [`Scanner::look_now`]), and when the map had it.
+    look: u64,
+    looked: Option<Instant>,
 }
 
 /// What is looked at on the map of the whole project.
@@ -263,7 +264,7 @@ pub struct MapDoc {
     /// What agents and people say of the code.
     said: Vec<Said>,
     /// Reads the project as long as the map is open.
-    _scanner: Scanner,
+    scanner: Scanner,
     batches: async_channel::Receiver<Batch>,
     /// The project was read once.
     read: bool,
@@ -332,7 +333,7 @@ impl MapDoc {
         MapDoc {
             links: Links::new(&root),
             said: Vec::new(),
-            _scanner: Scanner::start(&root, tx),
+            scanner: Scanner::start(&root, tx),
             repo: compare::repo_in(&root),
             root,
             batches,
@@ -1057,6 +1058,7 @@ impl App {
     }
 
     fn map_read(&mut self, id: DocId, batch: Batch) -> Task<Message> {
+        let (look, is_news) = (batch.look, !batch.is_empty());
         self.lsp.hub.changed_on_disk(&batch.changes);
         // Both are in the app: the map is taken out for the while.
         let mut links = match self.map_mut(id) {
@@ -1069,8 +1071,11 @@ impl App {
         if let Some(said) = batch.said {
             map.said = said;
         }
+        map.stale |= is_news || !map.read;
         map.read = true;
-        map.stale = true;
+        for reader in map.readers.iter_mut().filter(|reader| reader.look <= look) {
+            reader.looked.get_or_insert_with(Instant::now);
+        }
         let next = next_batch(id, map.batches.clone());
         Task::batch([next, self.ask_map(id)])
     }

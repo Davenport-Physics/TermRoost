@@ -105,7 +105,9 @@ fn settle(app: &mut App, limit: Duration) {
 /// Settles once the project's scanner has heard of a change.
 fn settle_after_a_change(app: &mut App) {
     let (id, map) = shown(app);
-    let batch = map.batches.recv_blocking().unwrap();
+    let batches = map.batches.clone();
+    // Not that it looked for an agent, and found nothing new.
+    let batch = std::iter::from_fn(|| batches.recv_blocking().ok()).find(|batch| !batch.is_empty()).unwrap();
     send(app, MapMsg::Read(id, batch));
     settle(app, Duration::from_secs(10));
 }
@@ -327,6 +329,32 @@ fn an_agent_reads_the_map_as_it_is_now_though_nobody_looks() {
     let beside = dir.path().join("app-2/app/src/view.rs#frame");
     let refused = reads(&mut app, beside.to_string_lossy().into_owned());
     assert!(refused.is_error && refused.text.starts_with("No map of that project is open."), "{refused:?}");
+}
+
+/// The scanner waits for a project to be still before it reads on, which one
+/// that is being built, say, isn't for a while.
+#[test]
+fn an_agent_reads_what_it_wrote_though_the_project_is_never_still() {
+    use std::sync::mpsc::{self, RecvTimeoutError};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("app");
+    shop(&root);
+    let mut app = app_with_a_project(dir.path(), &root);
+    send(&mut app, MapMsg::Open);
+    settle(&mut app, Duration::from_secs(10));
+    let (stop, stopped) = mpsc::channel::<()>();
+    let log = root.join("log");
+    let build = std::thread::spawn(move || {
+        while stopped.recv_timeout(Duration::from_millis(50)) == Err(RecvTimeoutError::Timeout) {
+            std::fs::write(&log, "building").unwrap();
+        }
+    });
+    std::thread::sleep(Duration::from_millis(100));
+    write(&root, "app/src/view.rs", "pub fn draw() {\n    frame();\n}\n\nfn frame() {}\n");
+    let read = reads(&mut app, root.join("app/src/view.rs#frame").to_string_lossy().into_owned());
+    drop(stop);
+    build.join().unwrap();
+    assert!(!read.is_error && read.text.contains("app/src/view.rs#draw"), "{read:?}");
 }
 
 /// With the rust-analyzer this computer has, if it has one.
@@ -1107,12 +1135,13 @@ fn an_agent_is_not_told_something_is_missing_before_the_map_could_have_it() {
     let map = app.map_mut(id).unwrap();
     // It was read, and waits to be drawn: while a project is first mapped,
     // that isn't done at once.
-    map.readers.push(Reader { call, asked: Asked::Find("fetch".into()), since: asked });
+    let looked = asked + Duration::from_millis(1);
+    let find = Asked::Find("fetch".into());
+    map.readers.push(Reader { call, asked: find, since: asked, look: 1, looked: Some(looked) });
     (map.stale, map.drawn_of) = (true, Some(asked));
-    std::thread::sleep(READ_AFTER + Duration::from_millis(50));
     app.answer_readers(id);
     assert!(answered.try_recv().is_err(), "what is drawn is from before");
-    app.map_mut(id).unwrap().drawn_of = Some(Instant::now());
+    app.map_mut(id).unwrap().drawn_of = Some(looked);
     app.answer_readers(id);
     assert!(answered.try_recv().is_ok());
 }

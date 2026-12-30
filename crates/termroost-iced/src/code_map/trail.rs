@@ -13,7 +13,7 @@ use termroost_core::code_map::said;
 use termroost_core::code_map::scene::{Options, Part, Sight, with_folder};
 use termroost_core::mcp::{Call, Stop, ToolResult};
 
-use super::{Goal, KEPT_UP, MapDoc, MapMsg, READ_AFTER, READ_WITHIN, Reader, too_wide, whole};
+use super::{Goal, KEPT_UP, MapDoc, MapMsg, READ_WITHIN, Reader, too_wide, whole};
 use crate::app::{App, Message};
 use crate::editor::{DocId, DocKind};
 use crate::icons::{Icon, icon};
@@ -240,7 +240,9 @@ impl App {
     fn wait_for_map(&mut self, id: DocId, call: Call, asked: Asked) -> Task<Message> {
         let Some(map) = self.map_mut(id) else { return Task::none() };
         let now = Instant::now();
-        map.readers.push(Reader { call, asked, since: now });
+        // It may not have heard yet of what the agent wrote just before.
+        let look = map.scanner.look_now();
+        map.readers.push(Reader { call, asked, since: now, look, looked: None });
         map.kept_up = Some(now + KEPT_UP);
         self.ask_map(id)
     }
@@ -250,20 +252,19 @@ impl App {
     pub(super) fn answer_readers(&mut self, id: DocId) {
         let Some(map) = self.map_mut(id) else { return };
         let drawn = map.is_drawn();
-        // Whether the map has what was written before an agent asked, and
-        // heard of a little later.
         let is_settled = map.read && !map.stale && !map.drawing;
-        let has_news = |since: Instant| is_settled || map.drawn_of.is_some_and(|of| of >= since + READ_AFTER);
         let due = |reader: &Reader| {
-            let waited = reader.since.elapsed();
+            // Whether the map has what was written before the agent asked.
+            let has_news =
+                reader.looked.is_some_and(|looked| is_settled || map.drawn_of.is_some_and(|of| of >= looked));
             let is_ready = match &reader.asked {
-                Asked::Of(_) => drawn && waited >= READ_AFTER,
+                Asked::Of(_) => drawn && has_news,
                 // Names are known long before what uses what is.
-                Asked::Find(_) => waited >= READ_AFTER && has_news(reader.since),
+                Asked::Find(_) => has_news,
                 // The user sees the map come along.
-                Asked::Show { trail, .. } => map.has_all(trail) || (waited >= READ_AFTER && has_news(reader.since)),
+                Asked::Show { trail, .. } => map.has_all(trail) || has_news,
             };
-            is_ready || waited >= READ_WITHIN
+            is_ready || reader.since.elapsed() >= READ_WITHIN
         };
         let due: Vec<bool> = map.readers.iter().map(due).collect();
         let (due, waiting): (Vec<_>, Vec<_>) =

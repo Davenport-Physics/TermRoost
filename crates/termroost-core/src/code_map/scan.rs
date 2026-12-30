@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -47,6 +47,15 @@ pub struct Batch {
     pub changes: Vec<(PathBuf, FileChange)>,
     /// What is said of the project, when that changed.
     pub said: Option<Vec<Said>>,
+    /// The last [`Scanner::look_now`] this has what was written before.
+    pub look: u64,
+}
+
+impl Batch {
+    /// Nothing changed: it only says that the scanner looked.
+    pub fn is_empty(&self) -> bool {
+        self.read.is_empty() && self.gone.is_empty() && self.said.is_none()
+    }
 }
 
 /// Reads a project until it is dropped.
@@ -54,7 +63,15 @@ pub struct Batch {
 pub struct Scanner {
     _watcher: Option<RecommendedWatcher>,
     /// Dropped with it, which ends the thread.
-    _wake: mpsc::Sender<()>,
+    wake: mpsc::Sender<Wake>,
+    looks: u64,
+}
+
+/// Why the scanner looks at the project again.
+enum Wake {
+    Changed,
+    /// Someone waits for it (see [`Scanner::look_now`]).
+    Now(u64),
 }
 
 impl Scanner {
@@ -69,6 +86,7 @@ impl Scanner {
             let mut known = HashMap::new();
             let mut first = true;
             let mut said = Vec::new();
+            let (mut asked, mut answered) = (0, 0);
             loop {
                 let mut batch = look(&root, &mut known, first);
                 let now = said::read(&root);
@@ -76,46 +94,68 @@ impl Scanner {
                     said.clone_from(&now);
                     batch.said = Some(now);
                 }
-                let news = first || !batch.read.is_empty() || !batch.gone.is_empty() || batch.said.is_some();
+                batch.look = asked;
+                let news = first || !batch.is_empty() || asked != answered;
                 if news && batches.send_blocking(batch).is_err() {
                     return;
                 }
                 first = false;
-                if !wait(&woken, watched) {
+                answered = asked;
+                if !wait(&woken, watched, &mut asked) {
                     return;
                 }
             }
         });
-        Scanner { _watcher: watcher, _wake: wake }
+        Scanner { _watcher: watcher, wake, looks: 0 }
+    }
+
+    /// Looks at the project at once, without waiting to hear of a change or
+    /// for the project to be still. The batch whose `look` is what this
+    /// returns, or more, has all that was written until now; it comes also
+    /// if nothing was.
+    pub fn look_now(&mut self) -> u64 {
+        self.looks += 1;
+        let _ = self.wake.send(Wake::Now(self.looks));
+        self.looks
     }
 }
 
-/// Waits for a change, and then for the project to be still. `false` when
-/// nobody wants to know any more.
-fn wait(woken: &mpsc::Receiver<()>, watched: bool) -> bool {
-    if watched {
-        if woken.recv().is_err() {
-            return false;
-        }
-    } else {
-        match woken.recv_timeout(POLL) {
-            Err(RecvTimeoutError::Disconnected) => return false,
-            Err(RecvTimeoutError::Timeout) | Ok(()) => return true,
-        }
-    }
-    let since = std::time::Instant::now();
+/// Waits for a change, and then for the project to be still, or until
+/// someone asks to look at once, which `asked` then says. `false` when nobody
+/// wants to know any more.
+fn wait(woken: &mpsc::Receiver<Wake>, watched: bool, asked: &mut u64) -> bool {
+    let mut changed = None;
     loop {
-        match woken.recv_timeout(GATHER) {
-            Ok(()) if since.elapsed() < MAX_GATHER => {}
+        let next = match changed {
+            Some(_) => woken.recv_timeout(GATHER),
+            None if watched => woken.recv().map_err(RecvTimeoutError::from),
+            None => woken.recv_timeout(POLL),
+        };
+        match next {
+            Ok(Wake::Now(look)) => {
+                *asked = look;
+                // The look has what else was heard of by now, too.
+                for wake in woken.try_iter() {
+                    if let Wake::Now(look) = wake {
+                        *asked = look;
+                    }
+                }
+                return true;
+            }
+            Ok(Wake::Changed) => {
+                if changed.get_or_insert_with(Instant::now).elapsed() >= MAX_GATHER {
+                    return true;
+                }
+            }
             Err(RecvTimeoutError::Disconnected) => return false,
-            _ => return true,
+            Err(RecvTimeoutError::Timeout) => return true,
         }
     }
 }
 
 /// Watches everything in `root`, and says so each time a file the map reads,
 /// or anything that could be a folder, changes.
-fn watch(root: &Path, wake: mpsc::Sender<()>) -> Option<RecommendedWatcher> {
+fn watch(root: &Path, wake: mpsc::Sender<Wake>) -> Option<RecommendedWatcher> {
     let top = root.to_path_buf();
     let heard = move |event: notify::Result<notify::Event>| {
         let matters = match &event {
@@ -124,7 +164,7 @@ fn watch(root: &Path, wake: mpsc::Sender<()>) -> Option<RecommendedWatcher> {
             Ok(event) => !matches!(event.kind, EventKind::Access(_)) && event.paths.iter().any(|p| counts(&top, p)),
         };
         if matters {
-            let _ = wake.send(());
+            let _ = wake.send(Wake::Changed);
         }
     };
     // On Linux this is a watch for each folder in it, those a build fills
@@ -348,6 +388,29 @@ mod tests {
         assert_eq!(batch.read[0].outline.items[0].name, "b");
         drop(scanner);
         assert!(rx.recv_blocking().is_err(), "its thread ended");
+    }
+
+    #[test]
+    fn it_looks_at_once_when_asked_and_says_so_without_news() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.py", "def a(): pass\n");
+        let (tx, rx) = async_channel::unbounded();
+        let mut scanner = Scanner::start(dir.path(), tx);
+        assert_eq!(rx.recv_blocking().unwrap().look, 0);
+        let look = scanner.look_now();
+        let batch = rx.recv_blocking().unwrap();
+        assert!(batch.is_empty() && batch.look == look);
+        write(dir.path(), "b.py", "def b(): pass\n");
+        let look = scanner.look_now();
+        let mut read = Vec::new();
+        loop {
+            let batch = rx.recv_blocking().unwrap();
+            read.extend(batch.read.into_iter().map(|r| r.path));
+            if batch.look >= look {
+                break;
+            }
+        }
+        assert_eq!(names(dir.path(), read), ["b.py"]);
     }
 
     #[test]

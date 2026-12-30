@@ -717,7 +717,7 @@ fn reachable<'a>(graph: &HashMap<&'a str, Vec<&'a str>>, tip: &'a str) -> HashSe
 
 #[cfg(test)]
 mod tests {
-    use super::super::diff::tests::{repo, run, write};
+    use super::super::diff::tests::{real_dir, repo, run, write};
     use super::*;
 
     fn remotes(names: &[&str]) -> Vec<String> {
@@ -859,8 +859,7 @@ mod tests {
         commit("wip 1");
         commit("wip 2");
         run(&repo, &["switch", "-q", "main"]);
-        // As git names it, with links resolved (macOS's `/var` is `/private/var`).
-        let other = dir.path().canonicalize().unwrap().join("app-wip");
+        let other = real_dir(dir.path()).join("app-wip");
         run(&repo, &["worktree", "add", "-q", &other.to_string_lossy(), "wip"]);
         std::fs::write(other.join("new.txt"), "x").unwrap();
 

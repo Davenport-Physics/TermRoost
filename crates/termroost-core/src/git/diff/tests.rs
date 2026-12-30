@@ -1,4 +1,5 @@
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use super::*;
 
@@ -286,6 +287,14 @@ pub(crate) fn repo() -> Option<(tempfile::TempDir, Repo)> {
     }
     let repo = Repo::discover(&root).unwrap();
     Some((dir, repo))
+}
+
+/// The folder `dir` as git names it, with links resolved: macOS's temporary
+/// folder is under one (`/var` is `/private/var`). Without the `\\?\` Windows
+/// then starts it with, under which git makes no folders.
+pub(crate) fn real_dir(dir: &Path) -> PathBuf {
+    let real = dir.canonicalize().unwrap();
+    PathBuf::from(real.to_string_lossy().trim_start_matches(r"\\?\"))
 }
 
 pub(crate) fn write(repo: &Repo, path: &str, text: &str) {

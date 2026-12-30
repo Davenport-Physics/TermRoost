@@ -1161,7 +1161,8 @@ fn an_agent_searches_the_map() {
     let told = asks(&mut app, search("load"));
     let told: serde_json::Value = serde_json::from_str(&told.text).unwrap();
     let found = &told["found"][0];
-    assert_eq!(found["place"], root.join("core/src/lib.rs").to_string_lossy().into_owned() + "#load");
+    let file = root.join("core").join("src").join("lib.rs");
+    assert_eq!(found["place"], file.to_string_lossy().into_owned() + "#load");
     assert_eq!((&found["kind"], &found["line"]), (&json!("function"), &json!(1)));
     assert_eq!((&found["used_by"], &found["uses"]), (&json!(2), &json!(1)), "with the test");
     assert!(told["found"].as_array().unwrap().len() == 1 && told.get("more").is_none());

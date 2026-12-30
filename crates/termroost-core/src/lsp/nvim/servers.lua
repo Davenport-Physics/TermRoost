@@ -180,10 +180,10 @@ servers['roslyn'] = {
   -- The solution's folder, else the project's: Roslyn opens what it finds
   -- there itself (`--autoLoadProjects`).
   root_dir = function(bufnr, on_dir)
-    local root = vim.fs.root(bufnr, function(name)
-      return name:match('%.slnx?$') ~= nil
-    end) or vim.fs.root(bufnr, function(name)
-      return name:match('%.csproj$') ~= nil
+    local root = vim.fs.root(bufnr, function(name, dir)
+      return name:match('%.slnx?$') ~= nil and is_file(dir, name)
+    end) or vim.fs.root(bufnr, function(name, dir)
+      return name:match('%.csproj$') ~= nil and is_file(dir, name)
     end) or running_root('roslyn')
     if root then
       on_dir(root)

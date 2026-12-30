@@ -170,10 +170,13 @@ fn up_to(dir: &Path, is: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     dir.ancestors().find(|d| is(d)).map(Path::to_path_buf)
 }
 
-/// Whether `dir` has a file whose name ends with `ending`.
+/// Whether `dir` has a file whose name ends with `ending`. A folder can have
+/// such a name too (`~/.cabal`), and says nothing of a project.
 fn has_file_ending(dir: &Path, ending: &str) -> bool {
     std::fs::read_dir(dir).is_ok_and(|entries| {
-        entries.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(ending))
+        entries
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().to_ascii_lowercase().ends_with(ending) && e.path().is_file())
     })
 }
 
@@ -389,6 +392,8 @@ mod tests {
         touch(&project.join("Api.csproj"));
         touch(&project.join("Controllers").join("Home.cs"));
         let file = project.join("Controllers").join("Home.cs");
+        // A folder isn't a solution, whatever it is called.
+        std::fs::create_dir(dir.path().join("Old.sln")).unwrap();
         assert_eq!(target(&file).unwrap().root, Root::Dir(project.clone()), "no solution: the project");
         touch(&solution.join("App.sln"));
         assert_eq!(target(&file).unwrap().root, Root::Dir(solution));

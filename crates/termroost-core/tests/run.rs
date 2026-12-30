@@ -248,7 +248,12 @@ fn stopping_asks_gently_then_ends_the_processes() {
     std::fs::create_dir(&own).unwrap();
     let (_, pane) = run(&mut core, p, spec("stubborn", waits(shell.name, true), &own));
     wait_for_count(&mut core, pane, "waiting", 1);
-    assert_ne!(termroost_core::detect::processes_in(&own, &[]), Vec::new(), "it runs there");
+    // It says so before it starts the program that shows there.
+    let runs = Instant::now() + Duration::from_secs(15);
+    while termroost_core::detect::processes_in(&own, &[]).is_empty() {
+        assert!(Instant::now() < runs, "it runs there");
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let asked = Instant::now();
     core.dispatch(Command::StopRun(pane)).unwrap();
     assert_eq!(wait_for_exit(&mut core, pane), None, "ended, with no code of its own");

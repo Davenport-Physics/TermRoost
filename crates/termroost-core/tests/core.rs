@@ -1547,18 +1547,45 @@ fn empty_prompts(core: &Core, pane: PaneId) -> usize {
     screen_text(core, pane).lines().filter(|l| l.trim_end().ends_with(['$', '>'])).count()
 }
 
+/// The title the tests' bash gives its window as it draws a prompt.
+#[cfg(windows)]
+const AT_PROMPT: &str = "at the prompt";
+
+/// A `bashrc` for the tests: bash's usual history in `dir` instead of the
+/// user's, and [`AT_PROMPT`].
+#[cfg(windows)]
+fn write_bashrc(dir: &Path) -> std::path::PathBuf {
+    let rc = dir.join("bashrc");
+    let history = dir.join("bash_history").display().to_string().replace('\\', "/");
+    std::fs::write(&rc, format!("HISTFILE='{history}'\nPS1=\"$PS1\"'\\[\\e]0;{AT_PROMPT}\\a\\]'\n")).unwrap();
+    rc
+}
+
+/// Whether `event` says that `pane`'s shell draws its first prompt. PowerShell
+/// says where it is then; bash only from the next one on, so it has a title.
+#[cfg(windows)]
+fn is_at_prompt(event: &Event, pane: PaneId) -> bool {
+    match event {
+        Event::CwdChanged { pane: p, .. } => *p == pane,
+        Event::TitleChanged { pane: p, title } => *p == pane && title == AT_PROMPT,
+        _ => false,
+    }
+}
+
 /// Restarts with the terminal's saved output, and waits until the new shell
-/// has drawn its prompt: its output came and then stopped.
+/// has drawn its prompt and its output then stopped.
 #[cfg(windows)]
 fn restart_to_prompt(dir: &Path, pane: PaneId) -> Core {
     let mut core = open(dir);
-    let started = Instant::now();
-    let mut last = None;
-    wait_for(&mut core, Duration::from_secs(30), |_, e| {
-        if matches!(e, Some(Event::TerminalDirty(p)) if *p == pane) {
-            last = Some(Instant::now());
+    let mut drawn = false;
+    let mut last = (None, Instant::now());
+    wait_for(&mut core, Duration::from_secs(30), |c, e| {
+        drawn |= e.is_some_and(|e| is_at_prompt(e, pane));
+        let output = c.terminal(pane).map(|h| h.generation());
+        if output != last.0 {
+            last = (output, Instant::now());
         }
-        started.elapsed() > Duration::from_secs(3) && last.is_some_and(|l| l.elapsed() > Duration::from_secs(2))
+        drawn && last.1.elapsed() > Duration::from_secs(2)
     });
     core
 }
@@ -1622,9 +1649,7 @@ fn restored_bash_shows_one_prompt() {
     eprintln!("using {bash}");
     let dir = tempfile::tempdir().unwrap();
     let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
-    // bash's usual history, in the test's folder instead of the user's.
-    let rc = dir.path().join("bashrc");
-    std::fs::write(&rc, format!("HISTFILE='{}'\n", slashes(&dir.path().join("bash_history")))).unwrap();
+    let rc = write_bashrc(dir.path());
     let shell = shell::join_command_line(&[bash.as_str(), "--rcfile", &slashes(&rc), "-i"]);
     let history = |pane: PaneId| dir.path().join(format!("shell-integration/history/{pane}.bash_history"));
     restored_terminals_show_one_prompt(dir.path(), &shell, history, |x| format!("echo {x}-$((6*7))"));

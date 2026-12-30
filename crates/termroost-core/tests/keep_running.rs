@@ -295,21 +295,48 @@ fn empty_prompts(core: &Core, pane: PaneId) -> usize {
     screen_text(core, pane).lines().filter(|l| l.trim_end().ends_with(['$', '>'])).count()
 }
 
-/// Opens the core and waits until the terminal's shell runs and its output
-/// came and then stopped.
+/// The title the tests' bash gives its window as it draws a prompt.
+#[cfg(windows)]
+const AT_PROMPT: &str = "at the prompt";
+
+/// A `bashrc` for the tests: bash's usual history in `dir` instead of the
+/// user's, and [`AT_PROMPT`].
+#[cfg(windows)]
+fn write_bashrc(dir: &Path) -> PathBuf {
+    let rc = dir.join("bashrc");
+    let history = dir.join("bash_history").display().to_string().replace('\\', "/");
+    std::fs::write(&rc, format!("HISTFILE='{history}'\nPS1=\"$PS1\"'\\[\\e]0;{AT_PROMPT}\\a\\]'\n")).unwrap();
+    rc
+}
+
+/// Whether `event` says that `pane`'s shell draws its first prompt. PowerShell
+/// says where it is then; bash only from the next one on, so it has a title.
+#[cfg(windows)]
+fn is_at_prompt(event: &Event, pane: PaneId) -> bool {
+    match event {
+        Event::CwdChanged { pane: p, .. } => *p == pane,
+        Event::TitleChanged { pane: p, title } => *p == pane && title == AT_PROMPT,
+        _ => false,
+    }
+}
+
+/// Opens the core and waits until the terminal's shell runs, has drawn its
+/// prompt and its output then stopped.
 #[cfg(windows)]
 fn open_settled(dir: &Path, pane: PaneId) -> Core {
     let mut core = open(dir);
     let events = core.events();
-    let started = Instant::now();
-    let mut last = None;
+    let mut drawn = false;
+    let mut last = (None, Instant::now());
     let mut taken = false;
     wait_until("the terminal's output", Duration::from_secs(30), || {
         while let Ok(e) = events.try_recv() {
-            if matches!(e, Event::TerminalDirty(p) if p == pane) {
-                last = Some(Instant::now());
-            }
+            drawn |= is_at_prompt(&e, pane);
             core.apply_event(&e);
+        }
+        let output = core.terminal(pane).map(|h| h.generation());
+        if output != last.0 {
+            last = (output, Instant::now());
         }
         // The core closed before may still hold on to the helper (it is in
         // this process, which goes on).
@@ -319,8 +346,7 @@ fn open_settled(dir: &Path, pane: PaneId) -> Core {
         }
         // Connected to its helper, too.
         let runs = core.terminal(pane).and_then(|h| h.shell_pid()).is_some();
-        runs && started.elapsed() > Duration::from_secs(3)
-            && last.is_some_and(|l: Instant| l.elapsed() > Duration::from_secs(2))
+        runs && drawn && last.1.elapsed() > Duration::from_secs(2)
     });
     core
 }
@@ -380,9 +406,7 @@ fn a_new_helper_shows_bash_prompt_once() {
     let bash = shell::split_command_line(&bash.command).unwrap().program;
     let dir = tempfile::tempdir().unwrap();
     let slashes = |p: &Path| p.display().to_string().replace('\\', "/");
-    // bash's usual history, in the test's folder instead of the user's.
-    let rc = dir.path().join("bashrc");
-    std::fs::write(&rc, format!("HISTFILE='{}'\n", slashes(&dir.path().join("bash_history")))).unwrap();
+    let rc = write_bashrc(dir.path());
     let shell = shell::join_command_line(&[bash.as_str(), "--rcfile", &slashes(&rc), "-i"]);
     let history = |pane: PaneId| dir.path().join(format!("shell-integration/history/{pane}.bash_history"));
     a_new_helper_shows_one_prompt(dir.path(), &shell, history, "echo first-$((6*7))");

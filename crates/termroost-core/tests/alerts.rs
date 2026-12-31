@@ -223,6 +223,20 @@ fn check(shell: Shell) {
     );
     assert!(!h.agent_working());
 
+    // Mistral Vibe's lifecycle state (OSC 7501, its blocked kind inside the
+    // state field before app=vibe, as its program_status.rs encodes it).
+    run(&(shell.print)(r"\e]7501;state=working:app=vibe\e\\"));
+    run(&(shell.print)(r"\e]7501;state=blocked:kind=question:app=vibe\e\\"));
+    assert_eq!(
+        next_alert(&mut core, pane, long),
+        Alert::Agent { agent: Some(AgentKind::Vibe), event: AgentEvent::Question, message: None }
+    );
+    run(&(shell.print)(r"\e]7501;state=done:app=vibe\e\\"));
+    assert_eq!(
+        next_alert(&mut core, pane, long),
+        Alert::Agent { agent: Some(AgentKind::Vibe), event: AgentEvent::Done, message: None }
+    );
+
     // Claude Code's title, which it sets while it runs. (Not from two commands:
     // between them, Git Bash's prompt sets a title of its own.)
     let working = (shell.print)("\\e]0;\u{25d0} Fixing\\a");

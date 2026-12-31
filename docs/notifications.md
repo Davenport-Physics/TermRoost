@@ -2,7 +2,7 @@
 
 Terminal Rooster alerts you when something needs attention in an unfocused terminal:
 
-- **Coding agents:** Claude Code, Codex, Grok, or Antigravity finishes a turn, requests approval, or asks a question.
+- **Coding agents:** Claude Code, Codex, Grok, Antigravity, or Mistral Vibe finishes a turn, requests approval, or asks a question.
 - **Failed commands:** A command or shell exits with a non-zero status, or a [command run in a session of its own](features.md#running-commands) fails (not when you stop it).
 
 ## Alert levels
@@ -47,9 +47,11 @@ No agent configuration is required.
 | Source | Signal read |
 | --- | --- |
 | Claude Code | Terminal title (`◐`/`◑` while working, `✳` when done or waiting) |
-| Codex, Antigravity | Terminal state sequences (`OSC 7501`: working, done, error, waiting for approval/question) |
+| Codex, Antigravity, Mistral Vibe | Terminal state sequences (`OSC 7501`: working, done, error, waiting for approval/question) |
 | Grok & other tools | Desktop notification requests (`OSC 9`, `OSC 777`, `OSC 99`), progress (`OSC 9;4`), and terminal bell during an agent session |
 | Failed commands | Command exit status reported by the shell (`OSC 133;D`) |
+
+Mistral Vibe reports `OSC 7501` with `app=vibe` when its tab status is on (the default); with it off, it rings the bell and marks the window title instead, which the table's last agent row covers.
 
 ## Shell integration
 

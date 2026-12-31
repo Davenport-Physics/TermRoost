@@ -8,7 +8,8 @@
 //!   Terminal). Agents such as Grok show one while they work.
 //! * `OSC 7501 ; state=<state>:app=<name>[:kind=<why>][:msg=<b64>]`: a program's
 //!   lifecycle state (`working`, `done`, `error`, `blocked`, `idle`, `clear`),
-//!   and `OSC 7501 ; ?` to query support. Codex and Antigravity (`agy`) send it.
+//!   and `OSC 7501 ; ?` to query support. Codex, Antigravity (`agy`) and
+//!   Mistral Vibe send it; the fields can come in any order.
 //! * `OSC 9 ; <text>` (iTerm2), `OSC 777 ; notify ; <title> ; <body>`
 //!   (urxvt, Ghostty, VTE) and `OSC 99` (kitty): a program asks for a desktop
 //!   notification, e.g. Codex or Grok at the end of a turn.
@@ -578,6 +579,27 @@ mod tests {
                     app: Some("antigravity".into()),
                     kind: Some("auth".into()),
                     message: Some("Sign in required".into()),
+                },
+            ]
+        );
+        // Vibe, as its program_status.rs encodes it: the blocked kind inside
+        // the state field before `app=vibe`, and a base64 message on errors.
+        assert_eq!(
+            scan(&[
+                b"\x1b]7501;state=blocked:kind=question:app=vibe\x1b\\\x1b]7501;state=error:app=vibe:msg=U2hlbGwgY29tbWFuZCBmYWlsZWQ=\x1b\\"
+            ]),
+            vec![
+                Signal::Status {
+                    state: "blocked".into(),
+                    app: Some("vibe".into()),
+                    kind: Some("question".into()),
+                    message: None,
+                },
+                Signal::Status {
+                    state: "error".into(),
+                    app: Some("vibe".into()),
+                    kind: None,
+                    message: Some("Shell command failed".into()),
                 },
             ]
         );

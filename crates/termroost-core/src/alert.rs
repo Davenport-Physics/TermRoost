@@ -8,8 +8,8 @@
 //!   [`crate::session::integration`]). Other shells can send it themselves.
 //! * **Claude Code** puts its state in the terminal title: `◐`/`◑` in front
 //!   while it works, `✳` when it is idle or waiting for an answer.
-//! * **Codex and Antigravity** report their state with `OSC 7501` (`working`,
-//!   `done`, `error`, `blocked` on an approval, a question or a sign-in).
+//! * **Codex, Antigravity and Mistral Vibe** report their state with `OSC 7501`
+//!   (`working`, `done`, `error`, `blocked` on an approval, a question or a sign-in).
 //! * **Progress indicators** (`OSC 9 ; 4`), which Grok shows while working.
 //! * **Notifications** a program asks for (`OSC 9`, `OSC 777`, `OSC 99`),
 //!   and the bell, which agents use at the end of a turn in terminals they
@@ -320,6 +320,43 @@ mod tests {
     }
 
     #[test]
+    fn vibe_status() {
+        // Vibe reports OSC 7501 with `app=vibe`, its blocked kind inside the
+        // state field (`state=blocked:kind=permission:app=vibe`), and a
+        // base64 message on errors.
+        let mut t = Tracker::default();
+        let status = |state: &str, kind: Option<&str>, message: Option<&str>| Signal::Status {
+            state: state.into(),
+            app: Some("vibe".into()),
+            kind: kind.map(Into::into),
+            message: message.map(Into::into),
+        };
+        assert_eq!(t.signal(status("idle", None, None)), None);
+        assert_eq!(t.signal(status("working", None, None)), None);
+        assert!(t.busy());
+        assert_eq!(t.signal(status("blocked", Some("permission"), None)), agent(AgentKind::Vibe, AgentEvent::Approval));
+        assert!(!t.busy());
+        t.signal(status("working", None, None));
+        assert_eq!(t.signal(status("blocked", Some("question"), None)), agent(AgentKind::Vibe, AgentEvent::Question));
+        t.signal(status("working", None, None));
+        assert_eq!(t.signal(status("done", None, None)), agent(AgentKind::Vibe, AgentEvent::Done));
+        assert_eq!(t.signal(status("idle", None, None)), None);
+        t.signal(status("working", None, None));
+        assert_eq!(
+            t.signal(status("error", None, Some("Shell command failed"))),
+            Some(Alert::Agent {
+                agent: Some(AgentKind::Vibe),
+                event: AgentEvent::Failed,
+                message: Some("Shell command failed".into()),
+            })
+        );
+        assert!(!t.busy());
+        // Its bell and notifications count too, when status reports are off.
+        t.agent = Some(AgentKind::Vibe);
+        assert_eq!(t.bell(), agent(AgentKind::Vibe, AgentEvent::Done));
+    }
+
+    #[test]
     fn failed_commands() {
         let mut t = Tracker::default();
         assert_eq!(t.signal(Signal::CommandDone(Some(0))), None);
@@ -365,7 +402,7 @@ mod tests {
         t.reset();
         assert_eq!(t.running(), None, "a new shell runs nothing yet");
         // Agents and nested shells wait for the user most of the time.
-        for line in ["claude --resume x", "bash", "Codex", "agy --resume x"] {
+        for line in ["claude --resume x", "bash", "Codex", "agy --resume x", "vibe --resume x"] {
             start(&mut t, line);
             assert_eq!(t.running(), None, "{line}");
         }

@@ -491,9 +491,10 @@ impl App {
                     ),
                     start,
                     muted_text(
-                        "Claude Code, Codex, Grok and Antigravity are detected automatically, also when you start \
-                         them yourself, and Terminal Rooster follows the session they are in (including /clear). \
-                         After a restart each terminal resumes its own conversation, not just the most recent one.",
+                        "Claude Code, Codex, Grok, Antigravity and Mistral Vibe are detected automatically, also \
+                         when you start them yourself, and Terminal Rooster follows the session they are in \
+                         (including /clear). After a restart each terminal resumes its own conversation, not just \
+                         the most recent one.",
                     )
                     .size(12),
                     field(
@@ -509,11 +510,22 @@ impl App {
             }
             Dialog::InstallAgent { kind, command, .. } => {
                 let label = kind.label();
-                let body = column![
+                let mut body = column![
                     para(format!("{label} isn't installed. Its installer runs in this terminal, then {label} starts.")),
                     ui::note(Tone::Neutral, text(command).font(MONO).size(12)),
                 ]
                 .spacing(12);
+                // Vibe's Windows install is a uv command, which fails unless
+                // uv is already on PATH; its Unix script installs uv itself.
+                if *kind == AgentKind::Vibe && command.starts_with("uv ") {
+                    body = body.push(ui::note(
+                        Tone::Neutral,
+                        para(
+                            "If uv isn't on the terminal's PATH yet, install it first with \
+                              irm https://astral.sh/uv/install.ps1 | iex in PowerShell, then try again.",
+                        ),
+                    ));
+                }
                 DialogParts::new(format!("Install {label}?"), body).confirm("Install", false)
             }
             Dialog::DictationModel { .. } => {

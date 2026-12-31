@@ -551,8 +551,8 @@ impl App {
             level_row(
                 Category::Agent,
                 "Coding agents",
-                "Claude Code, Codex, Grok or Antigravity finishes its turn or waits for you. Programs that ask for \
-                     a notification count too.",
+                "Claude Code, Codex, Grok, Antigravity or Mistral Vibe finishes its turn or waits for you. Programs \
+                     that ask for a notification count too.",
             ),
             setting(
                 "Notify while sub-agents run",
@@ -994,6 +994,10 @@ impl App {
                 ("Claude Code", format!("claude mcp add --scope user terminalrooster -- \"{exe}\" mcp")),
                 ("Codex", format!("codex mcp add terminalrooster -- \"{exe}\" mcp")),
                 ("Antigravity", format!("agy mcp add terminalrooster -- \"{exe}\" mcp")),
+                (
+                    "Mistral Vibe",
+                    format!("vibe mcp add terminalrooster --transport stdio --command \"{exe}\" --arg mcp"),
+                ),
             ];
             let mut lines = column![text("Run once to add it to an agent:").size(TEXT_SM).style(ui::muted)].spacing(6);
             for (agent, command) in commands {

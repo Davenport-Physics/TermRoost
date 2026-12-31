@@ -18,6 +18,8 @@ static GROK: LazyLock<svg::Handle> =
     LazyLock::new(|| svg::Handle::from_memory(include_bytes!("../icons/grok.svg").as_slice()));
 static ANTIGRAVITY: LazyLock<svg::Handle> =
     LazyLock::new(|| svg::Handle::from_memory(include_bytes!("../icons/antigravity.svg").as_slice()));
+static VIBE: LazyLock<svg::Handle> =
+    LazyLock::new(|| svg::Handle::from_memory(include_bytes!("../icons/vibe.svg").as_slice()));
 // The app icon only exists as PNGs. Wrapped in an SVG, it goes through the same
 // `svg` widget and cache as the logos, without iced's `image` feature.
 static TERMINAL: LazyLock<svg::Handle> = LazyLock::new(|| {
@@ -37,13 +39,14 @@ pub fn agent_icon<'a>(kind: AgentKind, size: f32, ink: impl Fn(&Theme) -> Color 
         AgentKind::Codex => &CODEX,
         AgentKind::Grok => &GROK,
         AgentKind::Antigravity => &ANTIGRAVITY,
+        AgentKind::Vibe => &VIBE,
     };
     let icon = svg(LazyLock::force(handle).clone()).width(size).height(size);
     match kind {
         // Grok's logo is plain black or white, so it can't keep a color of its
         // own on both light and dark backgrounds.
         AgentKind::Grok => icon.style(move |t, _| svg::Style { color: Some(ink(t)) }),
-        AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity => icon,
+        AgentKind::Claude | AgentKind::Codex | AgentKind::Antigravity | AgentKind::Vibe => icon,
     }
 }
 
@@ -98,6 +101,7 @@ mod tests {
             ("codex", include_bytes!("../icons/codex.svg")),
             ("grok", include_bytes!("../icons/grok.svg")),
             ("antigravity", include_bytes!("../icons/antigravity.svg")),
+            ("vibe", include_bytes!("../icons/vibe.svg")),
         ];
         let opts = usvg::Options::default();
         for (name, bytes) in icons {

@@ -13,6 +13,7 @@ fn test_homes(dir: &Path) -> AgentHomes {
         codex: agents.join("codex"),
         grok: agents.join("grok"),
         antigravity: agents.join("antigravity"),
+        vibe: agents.join("vibe"),
     }
 }
 
@@ -1093,6 +1094,7 @@ fn agents_started_by_hand_are_detected_and_resumed_exactly() {
         codex: dir.path().join("codex-home"),
         grok: dir.path().join("grok-home"),
         antigravity: dir.path().join("antigravity-home"),
+        vibe: dir.path().join("vibe-home"),
     };
     let fake = fake_claude(dir.path(), &homes);
     let open_with_homes = || {
@@ -1155,6 +1157,96 @@ fn agents_started_by_hand_are_detected_and_resumed_exactly() {
     let mut core = open_with_homes();
     assert_eq!(agent_of(&core, pane).and_then(|a| a.session_id).as_deref(), Some(C));
     wait_for_text(&mut core, pane, &format!("claude --resume {C}"));
+}
+
+/// A stand-in `vibe` that takes a session lease like the real one: writes
+/// `logs/session/active/<id>.lock.json` naming its own pid, then keeps running.
+#[cfg(unix)]
+fn fake_vibe(dir: &Path, homes: &AgentHomes) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let active = homes.vibe.join("logs/session/active");
+    std::fs::create_dir_all(&active).unwrap();
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("vibe");
+    let script = format!(
+        "#!/bin/sh\nid=\"$1\"\n\
+         printf '{{\"acquired_at\":\"%s\",\"lease_version\":1,\"process_id\":%s,\"session_id\":\"%s\"}}' \
+         \"$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\" $$ \"$id\" > \"{}/$id.lock.json\"\n\
+         echo \"FAKE-VIBE running $id\"\nwhile :; do sleep 1; done\n",
+        active.display()
+    );
+    std::fs::write(&path, script).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn vibe_started_by_hand_is_detected_and_resumed_exactly() {
+    let dir = tempfile::tempdir().unwrap();
+    let homes = test_homes(dir.path());
+    let fake = fake_vibe(dir.path(), &homes);
+    let active = homes.vibe.join("logs/session/active");
+    let open_with_homes = || {
+        Core::open(Config {
+            data_dir: Some(dir.path().join("data")),
+            autosave_interval: Duration::from_millis(200),
+            agent_homes: homes.clone(),
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let agent_of = |c: &Core, pane: PaneId| c.state().pane(pane).and_then(|p| p.agent.clone());
+    let wait_agent = |c: &mut Core, pane: PaneId, want: Option<&str>| {
+        wait_for(c, Duration::from_secs(20), |c, _| {
+            agent_of(c, pane).and_then(|a| a.session_id).as_deref() == want
+                && (want.is_none() || agent_of(c, pane).is_some_and(|a| a.kind == AgentKind::Vibe))
+        })
+    };
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    const C: &str = "cccccccc-0000-4000-8000-000000000003";
+
+    let pane;
+    {
+        let mut core = open_with_homes();
+        core.dispatch(Command::SetDefaultShell(Some("sh".into()))).unwrap();
+        core.dispatch(Command::CreateProject {
+            name: "p".into(),
+            working_dir: dir.path().into(),
+            shell: None,
+            host: None,
+        })
+        .unwrap();
+        pane = only_pane(&core);
+        let term = core.terminal(pane).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+
+        // Typed by hand, not through "Start agent".
+        term.text(&format!("{} {A}\r", fake.display()));
+        wait_for_text(&mut core, pane, &format!("FAKE-VIBE running {A}"));
+        wait_agent(&mut core, pane, Some(A));
+
+        // `/clear`: the old lease is released and a new one taken by the same process.
+        let lock = std::fs::read_to_string(active.join(format!("{A}.lock.json"))).unwrap();
+        std::fs::remove_file(active.join(format!("{A}.lock.json"))).unwrap();
+        std::fs::write(active.join(format!("{B}.lock.json")), lock.replace(A, B)).unwrap();
+        wait_agent(&mut core, pane, Some(B));
+
+        // Quitting the agent clears it.
+        term.write(vec![3u8]);
+        wait_for(&mut core, Duration::from_secs(20), |c, _| agent_of(c, pane).is_none());
+
+        term.text(&format!("{} {C}\r", fake.display()));
+        wait_agent(&mut core, pane, Some(C));
+        // C has a saved conversation, so it can be resumed.
+        std::fs::create_dir_all(homes.vibe.join(format!("logs/session/unified/{C}"))).unwrap();
+    }
+
+    let mut core = open_with_homes();
+    assert_eq!(agent_of(&core, pane).and_then(|a| a.session_id).as_deref(), Some(C));
+    wait_for_text(&mut core, pane, &format!("vibe --resume {C}"));
 }
 
 #[cfg(unix)]

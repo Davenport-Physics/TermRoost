@@ -85,7 +85,7 @@ pub struct Config {
     /// How often changed scrollback is saved and terminals are checked for
     /// agents and other programs.
     pub autosave_interval: Duration,
-    /// Where Claude Code, Codex, Grok and Antigravity keep their session records.
+    /// Where Claude Code, Codex, Grok, Antigravity and Mistral Vibe keep their session records.
     pub agent_homes: AgentHomes,
     /// How to start the helper process a terminal that keeps running when
     /// TerminalRooster quits runs under (see [`host`]). Without one, such
@@ -2339,7 +2339,8 @@ fn base_env_with(is_set: impl Fn(&str) -> bool) -> HashMap<String, String> {
     // Antigravity (`agy`) probes OSC 7501 with `OSC 7501;?` before emitting
     // status updates, and Windows ConPTY drops OSC replies sent back on the
     // PTY input stream. Tell it this terminal reads OSC 7501 unless the user
-    // already set the variable (e.g. `AGY_CLI_OSC7501=off`).
+    // already set the variable (e.g. `AGY_CLI_OSC7501=off`). Mistral Vibe
+    // needs no equivalent: it skips the probe on Windows and emits regardless.
     if !is_set("AGY_CLI_OSC7501") {
         env.insert("AGY_CLI_OSC7501".to_owned(), "on".to_owned());
     }

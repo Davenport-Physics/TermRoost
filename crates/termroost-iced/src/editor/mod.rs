@@ -2006,6 +2006,7 @@ pub(crate) mod tests {
                 codex: agents.join("codex"),
                 grok: agents.join("grok"),
                 antigravity: agents.join("antigravity"),
+                vibe: agents.join("vibe"),
             },
             ..Default::default()
         };

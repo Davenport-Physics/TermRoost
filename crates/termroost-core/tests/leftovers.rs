@@ -146,6 +146,7 @@ fn open(dir: &Path, helpers: bool) -> Core {
             codex: agents.join("codex"),
             grok: agents.join("grok"),
             antigravity: agents.join("antigravity"),
+            vibe: agents.join("vibe"),
         },
         host: helpers.then_some(host),
         resource_record: Duration::from_millis(300),

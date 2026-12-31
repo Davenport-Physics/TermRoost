@@ -731,6 +731,7 @@ mod tests {
             codex: dir.path().join("codex"),
             grok: dir.path().join("grok"),
             antigravity: dir.path().join("antigravity"),
+            vibe: dir.path().join("vibe"),
         };
         std::fs::create_dir_all(dir.path().join("claude/projects/p")).unwrap();
         std::fs::write(dir.path().join("claude/projects/p/abc.jsonl"), "").unwrap();

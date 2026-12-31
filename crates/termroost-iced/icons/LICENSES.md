@@ -6,14 +6,15 @@ under its own license (MIT).
 # Agent logos
 
 The logos are trademarks of their owners: Claude of Anthropic, Codex of
-OpenAI, Grok of xAI, Antigravity of Google. Terminal Rooster shows them only
-to mark which agent runs in a terminal.
+OpenAI, Grok of xAI, Antigravity of Google, Mistral AI of Mistral. Terminal
+Rooster shows them only to mark which agent runs in a terminal.
 
-## claude.svg
+## claude.svg, vibe.svg
 
-The path is `icons/claude.svg` from [Simple Icons](https://simpleicons.org)
-16.38.0, released under CC0 1.0 Universal. The fill is Claude's orange,
-`#D97757`.
+The paths are `icons/claude.svg` and `icons/mistralai.svg` (saved as
+`vibe.svg`) from [Simple Icons](https://simpleicons.org) 16.38.0, released
+under CC0 1.0 Universal. The fills are Claude's orange, `#D97757`, and
+Mistral's orange, `#FA520F`.
 
 ## codex.svg, grok.svg, antigravity.svg
 

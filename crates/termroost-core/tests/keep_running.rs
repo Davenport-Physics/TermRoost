@@ -34,6 +34,7 @@ fn open(dir: &Path) -> Core {
             codex: agents.join("codex"),
             grok: agents.join("grok"),
             antigravity: agents.join("antigravity"),
+            vibe: agents.join("vibe"),
         },
         host: Some(host_command()),
         ..Default::default()

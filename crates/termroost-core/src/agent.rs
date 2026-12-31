@@ -4,8 +4,8 @@
 //! directory, which is wrong when several agents work in the same project. So
 //! TerminalRooster owns the session id instead:
 //!
-//! * Claude Code and Grok accept `--session-id <uuid>` at launch, so the id is
-//!   generated up front and resumed with `--resume <uuid>`.
+//! * Claude Code, Grok and Mistral Vibe accept `--session-id <uuid>` at launch,
+//!   so the id is generated up front and resumed with `--resume <uuid>`.
 //! * Codex and Antigravity cannot be given an id; they are found by
 //!   [`crate::detect`], which also tracks agents started by hand and new
 //!   sessions started from inside an agent (`/clear`, `/new`).
@@ -25,10 +25,12 @@ pub enum AgentKind {
     Codex,
     Grok,
     Antigravity,
+    Vibe,
 }
 
 impl AgentKind {
-    pub const ALL: [AgentKind; 4] = [AgentKind::Claude, AgentKind::Codex, AgentKind::Grok, AgentKind::Antigravity];
+    pub const ALL: [AgentKind; 5] =
+        [AgentKind::Claude, AgentKind::Codex, AgentKind::Grok, AgentKind::Antigravity, AgentKind::Vibe];
 
     pub fn as_str(self) -> &'static str {
         match self {
@@ -36,6 +38,7 @@ impl AgentKind {
             AgentKind::Codex => "codex",
             AgentKind::Grok => "grok",
             AgentKind::Antigravity => "agy",
+            AgentKind::Vibe => "vibe",
         }
     }
 
@@ -45,6 +48,7 @@ impl AgentKind {
             AgentKind::Codex => "Codex",
             AgentKind::Grok => "Grok",
             AgentKind::Antigravity => "Antigravity",
+            AgentKind::Vibe => "Mistral Vibe",
         }
     }
 
@@ -57,7 +61,7 @@ impl AgentKind {
 
     /// Whether the session id can be chosen at launch.
     pub fn assigns_id(self) -> bool {
-        matches!(self, AgentKind::Claude | AgentKind::Grok)
+        matches!(self, AgentKind::Claude | AgentKind::Grok | AgentKind::Vibe)
     }
 }
 
@@ -79,6 +83,8 @@ const AGENT_ENV_VARS: &[&str] = &[
     "ANTIGRAVITY_CSRF_TOKEN",
     "ANTIGRAVITY_SOURCE_METADATA",
     "ANTIGRAVITY_PROJECT_ID",
+    "VIBE_SESSION",
+    "VIBE_APP_SERVER_BIN",
 ];
 
 /// Removes the agent session variables from this process's environment, so
@@ -100,7 +106,8 @@ pub unsafe fn clear_agent_env() {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AgentSession {
     pub kind: AgentKind,
-    /// Known session id; `None` while a Codex or Antigravity session is still being discovered.
+    /// Known session id; `None` while a Codex, Antigravity or hand-started
+    /// Vibe session is still being discovered.
     pub session_id: Option<String>,
     /// Extra command-line arguments, reused when resuming (e.g. `--model opus`).
     pub args: String,
@@ -122,6 +129,7 @@ impl AgentSession {
         let base = match (self.kind, &self.session_id) {
             (AgentKind::Claude, Some(id)) => format!("claude --session-id {id}"),
             (AgentKind::Grok, Some(id)) => format!("grok --session-id {id}"),
+            (AgentKind::Vibe, Some(id)) => format!("vibe --session-id {id}"),
             (kind, _) => kind.as_str().to_owned(),
         };
         join_args(base, &self.args)
@@ -134,6 +142,7 @@ impl AgentSession {
             AgentKind::Claude => format!("claude --resume {id}"),
             AgentKind::Grok => format!("grok --resume {id}"),
             AgentKind::Antigravity => format!("agy --resume {id}"),
+            AgentKind::Vibe => format!("vibe --resume {id}"),
             AgentKind::Codex => {
                 // `codex resume [OPTIONS] [SESSION_ID]`: options go before the id.
                 return Some(join_args("codex resume".into(), &self.args) + " " + id);
@@ -264,6 +273,12 @@ mod tests {
         assert_eq!(a.resume_command().unwrap(), "agy --resume abc --model flash");
         assert_eq!(AgentKind::parse("agy"), Some(AgentKind::Antigravity));
         assert_eq!(AgentKind::parse("antigravity"), Some(AgentKind::Antigravity));
+
+        let v = AgentSession::new(AgentKind::Vibe, " --yolo ".into());
+        let id = v.session_id.clone().unwrap();
+        assert_eq!(v.launch_command(), format!("vibe --session-id {id} --yolo"));
+        assert_eq!(v.resume_command().unwrap(), format!("vibe --resume {id} --yolo"));
+        assert_eq!(AgentKind::parse("vibe"), Some(AgentKind::Vibe));
     }
 
     #[test]

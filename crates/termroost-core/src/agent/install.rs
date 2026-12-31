@@ -87,14 +87,20 @@ fn is_absolute(path: &str, windows: bool) -> bool {
 
 impl AgentKind {
     /// The maker's install scripts: for Linux and macOS, and for Windows.
-    fn install_scripts(self) -> (&'static str, &'static str) {
+    /// `None` for a platform the maker documents no script for.
+    fn install_scripts(self) -> (Option<&'static str>, Option<&'static str>) {
         match self {
-            AgentKind::Claude => ("https://claude.ai/install.sh", "https://claude.ai/install.ps1"),
-            AgentKind::Codex => ("https://chatgpt.com/codex/install.sh", "https://chatgpt.com/codex/install.ps1"),
-            AgentKind::Grok => ("https://x.ai/cli/install.sh", "https://x.ai/cli/install.ps1"),
-            AgentKind::Antigravity => {
-                ("https://antigravity.google/cli/install.sh", "https://antigravity.google/cli/install.ps1")
+            AgentKind::Claude => (Some("https://claude.ai/install.sh"), Some("https://claude.ai/install.ps1")),
+            AgentKind::Codex => {
+                (Some("https://chatgpt.com/codex/install.sh"), Some("https://chatgpt.com/codex/install.ps1"))
             }
+            AgentKind::Grok => (Some("https://x.ai/cli/install.sh"), Some("https://x.ai/cli/install.ps1")),
+            AgentKind::Antigravity => {
+                (Some("https://antigravity.google/cli/install.sh"), Some("https://antigravity.google/cli/install.ps1"))
+            }
+            // Mistral Vibe's script installs uv too when it is missing; on
+            // Windows Mistral documents a uv install instead of a script.
+            AgentKind::Vibe => (Some("https://mistral.ai/vibe/install.sh"), None),
         }
     }
 
@@ -104,6 +110,8 @@ impl AgentKind {
         Some(match (self, windows) {
             (AgentKind::Grok, _) => home.join(".grok").join("bin"),
             (AgentKind::Claude, _) | (_, false) => home.join(".local").join("bin"),
+            // uv puts the tools it installs in `~/.local/bin` on Windows too.
+            (AgentKind::Vibe, true) => home.join(".local").join("bin"),
             (AgentKind::Codex, true) => local_app_data?.join(r"Programs\OpenAI\Codex\bin"),
             (AgentKind::Antigravity, true) => local_app_data?.join(r"agy\bin"),
         })
@@ -116,8 +124,14 @@ impl AgentKind {
 pub fn install_command(kind: AgentKind, windows: bool) -> String {
     let (sh, ps1) = kind.install_scripts();
     if windows {
-        format!(r#"powershell -NoProfile -ExecutionPolicy Bypass -Command "irm {ps1} | iex""#)
+        match ps1 {
+            Some(ps1) => format!(r#"powershell -NoProfile -ExecutionPolicy Bypass -Command "irm {ps1} | iex""#),
+            // No Windows script (Mistral Vibe): the maker's package-manager
+            // command, which needs that manager (uv) already on PATH.
+            None => "uv tool install --python 3.14 mistral-vibe".into(),
+        }
     } else {
+        let sh = sh.expect("every agent has a Unix install script");
         // Codex documents its script for sh, the others for bash.
         let runner = if kind == AgentKind::Codex { "sh" } else { "bash" };
         format!("curl -fsSL {sh} | {runner}")
@@ -252,11 +266,19 @@ mod tests {
             install_command(AgentKind::Antigravity, true),
             r#"powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://antigravity.google/cli/install.ps1 | iex""#
         );
+        // Vibe: its maker's script on Unix (which installs uv too), a uv
+        // command on Windows, which has no script of its own.
+        assert_eq!(install_command(AgentKind::Vibe, false), "curl -fsSL https://mistral.ai/vibe/install.sh | bash");
+        assert_eq!(install_command(AgentKind::Vibe, true), "uv tool install --python 3.14 mistral-vibe");
 
         let shell = |syntax, windows| InstallShell { syntax, windows };
         assert_eq!(
             install_line(AgentKind::Grok, shell(Syntax::Posix, false), "grok --session-id 1"),
             "command -v grok >/dev/null 2>&1 || curl -fsSL https://x.ai/cli/install.sh | bash && grok --session-id 1"
+        );
+        assert_eq!(
+            install_line(AgentKind::Vibe, shell(Syntax::Posix, false), "vibe --session-id 1"),
+            "command -v vibe >/dev/null 2>&1 || curl -fsSL https://mistral.ai/vibe/install.sh | bash && vibe --session-id 1"
         );
         let ps = install_line(AgentKind::Codex, shell(Syntax::PowerShell, true), "codex --yolo");
         assert!(
@@ -328,7 +350,11 @@ mod tests {
     fn install_folders() {
         let home = Path::new("/home/me");
         assert_eq!(dirs_for(false, home, None), [home.join(".local/bin"), home.join(".grok/bin")]);
+        // Vibe's own folder, not just what the deduplication leaves: uv puts
+        // it in `~/.local/bin`, which Claude already adds to the list.
+        assert_eq!(AgentKind::Vibe.install_dir(false, home, None), Some(home.join(".local").join("bin")));
         let (home, local) = (Path::new(r"C:\Users\me"), Path::new(r"C:\Users\me\AppData\Local"));
+        assert_eq!(AgentKind::Vibe.install_dir(true, home, Some(local)), Some(home.join(".local").join("bin")));
         assert_eq!(
             dirs_for(true, home, Some(local)),
             [

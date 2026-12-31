@@ -179,6 +179,7 @@ fn open(dir: &Path) -> Core {
             codex: homes.join("codex"),
             grok: homes.join("grok"),
             antigravity: homes.join("antigravity"),
+            vibe: homes.join("vibe"),
         },
         ..Default::default()
     })

@@ -1600,6 +1600,7 @@ mod navigation_tests {
                         codex: root.join("codex"),
                         grok: root.join("grok"),
                         antigravity: root.join("antigravity"),
+                        vibe: root.join("vibe"),
                     },
                     ..Config::default()
                 })

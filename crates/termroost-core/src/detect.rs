@@ -20,6 +20,14 @@
 //!   (the newest non-subagent conversation in the process's folder active since
 //!   the process started) or the id on its command line (`agy --resume <id>`,
 //!   `agy --conversation <id>`, `agy -r <id>`).
+//! * **Mistral Vibe** (`vibe`) writes a lock per active session,
+//!   `~/.vibe/logs/session/active/<id>.lock.json` (`process_id`, `session_id`,
+//!   `acquired_at`), held by one process of its tree — not always the `vibe`
+//!   launcher, which on Windows sits above several Python and Rust children.
+//!   A terminal is matched to its session by the lock of a process below its
+//!   shell (a lock whose holder started after it was acquired names a reused
+//!   process id and is ignored), or by the id on the launcher's command line
+//!   (`vibe --resume <id>`, `vibe --session-id <id>`).
 //!
 //! The detector walks each terminal's process tree (the shell and everything
 //! below it) and looks every process up in those records. So agents are found
@@ -44,6 +52,7 @@ pub struct AgentHomes {
     pub codex: PathBuf,
     pub grok: PathBuf,
     pub antigravity: PathBuf,
+    pub vibe: PathBuf,
 }
 
 impl Default for AgentHomes {
@@ -53,9 +62,9 @@ impl Default for AgentHomes {
 }
 
 impl AgentHomes {
-    /// `~/.claude`, `~/.codex`, `~/.grok` and `~/.gemini/antigravity-cli`,
-    /// honouring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`,
-    /// `ANTIGRAVITY_APP_DATA_DIR` and `ANTIGRAVITY_GEMINI_DIR`.
+    /// `~/.claude`, `~/.codex`, `~/.grok`, `~/.gemini/antigravity-cli` and
+    /// `~/.vibe`, honouring `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `GROK_HOME`,
+    /// `ANTIGRAVITY_APP_DATA_DIR`, `ANTIGRAVITY_GEMINI_DIR` and `VIBE_HOME`.
     pub fn from_env() -> AgentHomes {
         let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf()).unwrap_or_default();
         let pick = |var: &str, dir: &str| {
@@ -70,6 +79,7 @@ impl AgentHomes {
             codex: pick("CODEX_HOME", ".codex"),
             grok: pick("GROK_HOME", ".grok"),
             antigravity,
+            vibe: pick("VIBE_HOME", ".vibe"),
         }
     }
 
@@ -81,6 +91,7 @@ impl AgentHomes {
             AgentKind::Grok => any_subdir(&self.grok.join("sessions"), |d| d.join(id).is_dir()),
             AgentKind::Codex => codex_rollout_exists(&self.codex.join("sessions"), id),
             AgentKind::Antigravity => antigravity_session_exists(&self.antigravity, id),
+            AgentKind::Vibe => vibe_session_exists(&self.vibe, id),
         }
     }
 
@@ -99,6 +110,19 @@ fn antigravity_session_exists(home: &Path, id: &str) -> bool {
         return true;
     }
     dir.join(format!("{id}.db")).is_file() || dir.join(format!("{id}.pb")).is_file()
+}
+
+/// Looks for `logs/session/unified/<id>`, a saved session's folder. Vibe
+/// saves nothing before the first message, so a session closed earlier is
+/// started again rather than resumed.
+fn vibe_session_exists(vibe_home: &Path, id: &str) -> bool {
+    let unified = vibe_home.join("logs").join("session").join("unified");
+    if !unified.is_dir() {
+        // No unified-session folder: an older layout, which this cannot tell
+        // from a session saved elsewhere.
+        return true;
+    }
+    unified.join(id).is_dir()
 }
 
 fn any_subdir(dir: &Path, found: impl Fn(&Path) -> bool) -> bool {
@@ -133,7 +157,8 @@ fn codex_rollout_exists(root: &Path, id: &str) -> bool {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ObservedAgent {
     pub kind: AgentKind,
-    /// `None` for a Codex that has not started its first thread yet.
+    /// `None` for a Codex that has not started its first thread yet, or a Vibe
+    /// whose session no lock or command line names yet.
     pub session_id: Option<String>,
     pub pid: u32,
 }
@@ -221,9 +246,11 @@ impl Detector {
             kids.sort();
         }
         let grok = read_grok_registry(&homes.grok);
+        let vibe = read_vibe_registry(&homes.vibe);
         let mut out = HashMap::new();
         let mut codex = Vec::new();
         let mut antigravity = Vec::new();
+        let mut vibes = Vec::new();
 
         for (pane, shell) in shells {
             // Breadth first: the agent closest to the shell wins (an agent may
@@ -231,7 +258,7 @@ impl Detector {
             // of the first Codex).
             let mut queue = VecDeque::from([Pid::from_u32(*shell)]);
             while let Some(pid) = queue.pop_front() {
-                match sys.process(pid).and_then(|p| identify(homes, pid, p, &grok)) {
+                match sys.process(pid).and_then(|p| identify(homes, pid, p, &grok, &vibe)) {
                     Some(Hit::Agent(obs)) => {
                         out.insert(*pane, obs);
                         break;
@@ -242,6 +269,10 @@ impl Detector {
                     }
                     Some(Hit::Antigravity(a)) => {
                         antigravity.push((*pane, a));
+                        break;
+                    }
+                    Some(Hit::Vibe(v)) => {
+                        vibes.push((*pane, v));
                         break;
                     }
                     None => {}
@@ -308,6 +339,13 @@ impl Detector {
                 agy_claimed.insert(id.clone());
             }
             out.insert(pane, ObservedAgent { kind: AgentKind::Antigravity, session_id: id, pid: a.pid });
+        }
+
+        // A Vibe launcher's session is resolved from the locks held by the
+        // processes below it, which the walk above did not visit.
+        for (pane, v) in vibes {
+            let id = vibe_session(&vibe, &children, sys, &v);
+            out.insert(pane, ObservedAgent { kind: AgentKind::Vibe, session_id: id, pid: v.pid });
         }
         out
     }
@@ -430,7 +468,7 @@ impl Procs {
             match p.agent {
                 Some(kind) => {
                     add(Program { name: kind.label().to_owned(), agent: Some(kind), started_by: None });
-                    for name in self.agent_commands(pid) {
+                    for name in self.agent_commands(pid, kind) {
                         add(Program { name, agent: None, started_by: Some(kind) });
                     }
                 }
@@ -444,16 +482,35 @@ impl Procs {
     /// run commands through a shell (`bash -c …`, `cmd /c …`), in the
     /// foreground or left in the background; what they start directly is
     /// their own machinery (language servers, MCP servers) and is left out.
-    /// A command whose program can't be seen (a builtin, or an MSYS tool,
-    /// which leaves the Windows process tree) is named by its shell.
-    fn agent_commands(&self, agent: u32) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let mut seen = HashSet::from([agent]);
-        for command in self.kids(agent) {
-            let Some(p) = self.procs.get(&command) else { continue };
-            if !SHELLS.contains(&p.stem.as_str()) || interactive_shell(&p.stem, &p.args) {
+    ///
+    /// Most agents start their command shells directly, so only their
+    /// children are looked at. Vibe runs them in worker processes several
+    /// levels below its launcher, so its whole tree is searched, stopping at
+    /// another agent's subtree. A command whose program can't be seen (a
+    /// builtin, or an MSYS tool, which leaves the Windows process tree) is
+    /// named by its shell.
+    fn agent_commands(&self, agent: u32, kind: AgentKind) -> Vec<String> {
+        // The shells to look under.
+        let mut shells: Vec<u32> = Vec::new();
+        let mut pending: VecDeque<u32> = self.kids(agent).collect();
+        let mut searched = HashSet::from([agent]);
+        while let Some(pid) = pending.pop_front() {
+            if !searched.insert(pid) {
                 continue;
             }
+            let Some(p) = self.procs.get(&pid) else { continue };
+            if SHELLS.contains(&p.stem.as_str()) {
+                if !interactive_shell(&p.stem, &p.args) {
+                    shells.push(pid);
+                }
+            } else if kind == AgentKind::Vibe && p.agent.is_none_or(|k| k == kind) {
+                pending.extend(self.kids(pid));
+            }
+        }
+        let mut out: Vec<String> = Vec::new();
+        let mut seen = HashSet::from([agent]);
+        for command in shells {
+            let Some(p) = self.procs.get(&command) else { continue };
             let mut shell = &p.shown;
             let mut found = Vec::new();
             let mut queue = VecDeque::from([command]);
@@ -1281,7 +1338,23 @@ fn runs_as(name: &std::ffi::OsStr, cmd: &[std::ffi::OsString], program: &str) ->
         return true;
     }
     let runtime = ["node", "bun", "deno"].contains(&name.as_str());
-    runtime && script.is_some_and(|a| stem(a) == program || a.to_string_lossy().to_lowercase().contains(program))
+    if runtime && script.is_some_and(|a| stem(a) == program || a.to_string_lossy().to_lowercase().contains(program)) {
+        return true;
+    }
+    // A Python-wrapped launcher: Vibe is a Python script on Linux and macOS,
+    // and its Windows workers run `python …/vibe.exe`. Only a script named
+    // exactly the program counts, without an extension or with `.exe`:
+    // `python codex.py` or a path through a folder called `vibe` is not the
+    // agent, and `python -m vibe` is found by its session lock instead.
+    // Versioned names reduce to their base before the first dot: `python3.14`
+    // (macOS) and the `python3.14` that `python3.14.exe` stems to (Windows).
+    let base = name.split('.').next().unwrap_or(name.as_str());
+    let python = ["python", "python3", "pythonw"].contains(&base);
+    python
+        && script.is_some_and(|a| {
+            stem(a) == program
+                && Path::new(a).extension().is_none_or(|e| e.to_string_lossy().eq_ignore_ascii_case("exe"))
+        })
 }
 
 /// A Codex terminal whose thread is resolved after all panes are scanned.
@@ -1302,18 +1375,41 @@ struct AntigravityProcess {
     cmd: Vec<String>,
 }
 
+/// A Vibe (`vibe`) launcher whose session is resolved after all panes are
+/// scanned: the lock of its session is held by one of the processes below it.
+struct VibeProcess {
+    pid: u32,
+    cmd: Vec<String>,
+}
+
 enum Hit {
     Agent(ObservedAgent),
     Codex(CodexProcess),
     Antigravity(AntigravityProcess),
+    Vibe(VibeProcess),
 }
 
-fn identify(homes: &AgentHomes, pid: Pid, p: &Process, grok: &HashMap<u32, (String, Option<u64>)>) -> Option<Hit> {
+fn identify(
+    homes: &AgentHomes,
+    pid: Pid,
+    p: &Process,
+    grok: &HashMap<u32, (String, Option<u64>)>,
+    vibe: &HashMap<u32, (String, SystemTime)>,
+) -> Option<Hit> {
     let raw = pid.as_u32();
     if let Some((id, start)) = grok.get(&raw)
         && start_matches(raw, *start)
     {
         return Some(Hit::Agent(ObservedAgent { kind: AgentKind::Grok, session_id: Some(id.clone()), pid: raw }));
+    }
+    // Vibe's lock names the process holding the session, which the walk
+    // reaches on its own where the launcher isn't matched by name (started
+    // as `python -m vibe`, say, or before its lock is written the launcher
+    // falls back to the id on its command line, below).
+    if let Some((id, acquired)) = vibe.get(&raw)
+        && vibe_lock_matches(p.start_time(), *acquired)
+    {
+        return Some(Hit::Agent(ObservedAgent { kind: AgentKind::Vibe, session_id: Some(id.clone()), pid: raw }));
     }
     if runs(p, "claude")
         && let Some((id, start)) = read_claude_registry(&homes.claude, raw)
@@ -1334,6 +1430,12 @@ fn identify(homes: &AgentHomes, pid: Pid, p: &Process, grok: &HashMap<u32, (Stri
             pid: raw,
             started: p.start_time(),
             cwd: None,
+            cmd: p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect(),
+        }));
+    }
+    if runs(p, "vibe") {
+        return Some(Hit::Vibe(VibeProcess {
+            pid: raw,
             cmd: p.cmd().iter().map(|a| a.to_string_lossy().into_owned()).collect(),
         }));
     }
@@ -1385,6 +1487,100 @@ fn read_grok_registry(grok_home: &Path) -> HashMap<u32, (String, Option<u64>)> {
     let Ok(text) = std::fs::read_to_string(grok_home.join("active_sessions.json")) else { return HashMap::new() };
     let entries: Vec<GrokEntry> = serde_json::from_str(&text).unwrap_or_default();
     entries.into_iter().map(|e| (e.pid, (e.session_id, e.pid_start))).collect()
+}
+
+#[derive(Deserialize)]
+struct VibeLock {
+    process_id: u32,
+    session_id: String,
+    acquired_at: String,
+}
+
+/// `pid -> (session id, when the lock was acquired)` from the diagnostics
+/// `~/.vibe/logs/session/active/<id>.lock.json` writes beside each session
+/// lease a live process holds. Only main sessions count: a sub-agent's id
+/// (`child-…`) and the store's maintenance lease (`process-output-cleanup`)
+/// are not UUIDs. A read during an acquire can be torn, and a lock file is
+/// gone once its session is released.
+fn read_vibe_registry(vibe_home: &Path) -> HashMap<u32, (String, SystemTime)> {
+    let mut out: HashMap<u32, (String, SystemTime)> = HashMap::new();
+    let dir = vibe_home.join("logs").join("session").join("active");
+    let Ok(entries) = std::fs::read_dir(dir) else { return out };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().is_none_or(|e| e != "json") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let Ok(lock) = serde_json::from_str::<VibeLock>(&text) else { continue };
+        if !looks_like_uuid(&lock.session_id) {
+            continue;
+        }
+        let Ok(acquired) = chrono::DateTime::parse_from_rfc3339(&lock.acquired_at) else { continue };
+        let secs = u64::try_from(acquired.timestamp()).unwrap_or(0);
+        let at = UNIX_EPOCH + Duration::new(secs, acquired.timestamp_subsec_nanos());
+        // One process can hold several leases; its newest main session is its own.
+        if out.get(&lock.process_id).is_none_or(|(_, old)| at > *old) {
+            out.insert(lock.process_id, (lock.session_id, at));
+        }
+    }
+    out
+}
+
+/// Whether a Vibe lock can belong to a process that started at `started`
+/// (seconds since the epoch): a holder starts before it takes the lock, so a
+/// process that started after `acquired` has the id of a holder that is gone.
+fn vibe_lock_matches(started: u64, acquired: SystemTime) -> bool {
+    let acquired = acquired.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(u64::MAX);
+    started <= acquired.saturating_add(2)
+}
+
+/// The session a Vibe launcher runs: the newest main-session lock held by a
+/// process below it (its own included), else the id on its command line.
+fn vibe_session(
+    registry: &HashMap<u32, (String, SystemTime)>,
+    children: &HashMap<Pid, Vec<Pid>>,
+    sys: &System,
+    launcher: &VibeProcess,
+) -> Option<String> {
+    let mut seen = HashSet::from([launcher.pid]);
+    let mut queue = VecDeque::from([launcher.pid]);
+    let mut best: Option<(SystemTime, String)> = None;
+    while let Some(pid) = queue.pop_front() {
+        if let Some((id, acquired)) = registry.get(&pid)
+            && sys.process(Pid::from_u32(pid)).is_some_and(|p| vibe_lock_matches(p.start_time(), *acquired))
+            && best.as_ref().is_none_or(|(at, _)| *acquired > *at)
+        {
+            best = Some((*acquired, id.clone()));
+        }
+        for kid in children.get(&Pid::from_u32(pid)).into_iter().flatten() {
+            if seen.insert(kid.as_u32()) {
+                queue.push_back(kid.as_u32());
+            }
+        }
+    }
+    best.map(|(_, id)| id).or_else(|| resumed_vibe_session(&launcher.cmd))
+}
+
+/// The session id named on a `vibe --resume <id>` / `vibe --session-id <id>`
+/// command line.
+fn resumed_vibe_session(cmd: &[String]) -> Option<String> {
+    for (i, arg) in cmd.iter().enumerate() {
+        for flag in ["--resume", "--session-id"] {
+            if let Some(val) = arg.strip_prefix(flag).and_then(|s| s.strip_prefix('='))
+                && looks_like_uuid(val)
+            {
+                return Some(val.to_owned());
+            }
+            if arg == flag
+                && let Some(val) = cmd.get(i + 1)
+                && looks_like_uuid(val)
+            {
+                return Some(val.clone());
+            }
+        }
+    }
+    None
 }
 
 /// Guards against a reused pid: on Linux both registries record the process
@@ -2012,6 +2208,7 @@ mod tests {
             codex: dir.join("codex"),
             grok: dir.join("grok"),
             antigravity: dir.join("antigravity"),
+            vibe: dir.join("vibe"),
         }
     }
 
@@ -2041,6 +2238,35 @@ mod tests {
         assert_eq!(grok.get(&77), Some(&("01a1e22a-903b-72b0-96f5-568fd03ad5a4".to_owned(), Some(1832929))));
         std::fs::write(h.grok.join("active_sessions.json"), "not json").unwrap();
         assert!(read_grok_registry(&h.grok).is_empty());
+
+        // Vibe: one diagnostic per lease; sub-agent and maintenance leases
+        // are not main sessions, and a torn read is skipped.
+        let active = h.vibe.join("logs/session/active");
+        std::fs::create_dir_all(&active).unwrap();
+        let id = "01a2cd7f-ad59-7220-b78d-dd974d26e71a";
+        std::fs::write(
+            active.join(format!("{id}.lock.json")),
+            r#"{"acquired_at":"2026-12-31T19:08:42.899Z","lease_version":1,"process_id":77,"session_id":"01a2cd7f-ad59-7220-b78d-dd974d26e71a"}"#,
+        )
+        .unwrap();
+        std::fs::write(active.join(format!("{id}.lock")), "").unwrap();
+        std::fs::write(
+            active.join("child-820fb4871f44888244240aa6.lock.json"),
+            r#"{"acquired_at":"2026-12-31T19:13:11.999Z","lease_version":1,"process_id":77,"session_id":"child-820fb4871f44888244240aa6"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            active.join("process-output-cleanup.lock.json"),
+            r#"{"acquired_at":"2026-12-31T19:14:00.000Z","lease_version":1,"process_id":78,"session_id":"process-output-cleanup"}"#,
+        )
+        .unwrap();
+        std::fs::write(active.join("torn.lock.json"), "{").unwrap();
+        let vibe = read_vibe_registry(&h.vibe);
+        assert_eq!(vibe.len(), 1, "only the main session's lock counts: {vibe:?}");
+        let (sid, acquired) = &vibe[&77];
+        assert_eq!(sid, id);
+        assert!(vibe_lock_matches(1_798_744_000, *acquired), "a holder starts before its lock");
+        assert!(!vibe_lock_matches(u64::MAX, *acquired), "a reused id is not the holder");
     }
 
     #[test]
@@ -2073,6 +2299,12 @@ mod tests {
         let pb_id = "01a1e121-e618-7503-83d2-6767497fb5d8";
         std::fs::write(h.antigravity.join(format!("conversations/{pb_id}.pb")), "").unwrap();
         assert!(h.session_exists(AgentKind::Antigravity, pb_id));
+
+        assert!(h.session_exists(AgentKind::Vibe, id), "unknown layout");
+        std::fs::create_dir_all(h.vibe.join("logs/session/unified")).unwrap();
+        assert!(!h.session_exists(AgentKind::Vibe, id), "nothing saved before the first message");
+        std::fs::create_dir_all(h.vibe.join(format!("logs/session/unified/{id}"))).unwrap();
+        assert!(h.session_exists(AgentKind::Vibe, id));
     }
 
     #[test]
@@ -2251,6 +2483,19 @@ mod tests {
         assert!(!runs("bash", &["/bin/sh", "/Users/me/bin/claude-helper"], "claude"));
         assert!(!runs("bash", &["bash", "-c", "claude --resume x"], "claude"));
         assert!(!runs("bash", &["-bash"], "claude"));
+        // Python-wrapped launchers: Vibe's script on Linux and macOS, and its
+        // Windows workers running `python …/vibe.exe`.
+        assert!(runs("python3.14", &["python3.14", "/home/me/.local/bin/vibe", "--yolo"], "vibe"));
+        assert!(runs("python", &["python", "C:/Users/me/.local/bin/vibe.exe", "--resume", "x"], "vibe"));
+        assert!(runs("python3", &["python3", "/Users/me/.local/bin/vibe"], "vibe"));
+        // A versioned Windows executable: python3.14.exe stems to python3.14.
+        assert!(runs("python3.14.exe", &["python3.14.exe", "C:/Python314/vibe.exe"], "vibe"));
+        // But not a script that merely has the name, or a path through a
+        // folder that has it, or `python -m vibe` (found by its lock instead).
+        assert!(!runs("python3", &["python3", "/home/me/codex.py"], "codex"));
+        assert!(!runs("python3", &["python3", "/home/me/projects/vibe-clone/main.py"], "vibe"));
+        assert!(!runs("python3", &["python3", "-m", "vibe"], "vibe"));
+        assert!(!runs("python3", &["python3", "/home/me/.local/bin/vibe-app-server.exe"], "vibe"));
     }
 
     #[test]
@@ -2260,6 +2505,99 @@ mod tests {
         assert_eq!(resumed_thread(&cmd(&["codex", "resume", "-c", "x=1", id])), Some(id.into()));
         assert_eq!(resumed_thread(&cmd(&["codex", "--yolo"])), None);
         assert_eq!(resumed_thread(&cmd(&["codex", "resume", "--last"])), None);
+    }
+
+    #[test]
+    fn vibe_resume_argument() {
+        let id = "01a2cd7f-ad59-7220-b78d-dd974d26e71a";
+        let cmd = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(resumed_vibe_session(&cmd(&["vibe", "--resume", id])), Some(id.into()));
+        assert_eq!(resumed_vibe_session(&cmd(&["vibe", "--session-id", id, "--yolo"])), Some(id.into()));
+        assert_eq!(resumed_vibe_session(&cmd(&["vibe", &format!("--resume={id}")])), Some(id.into()));
+        // No id: the session picker, the last session, or a fresh start.
+        assert_eq!(resumed_vibe_session(&cmd(&["vibe", "--resume"])), None);
+        assert_eq!(resumed_vibe_session(&cmd(&["vibe", "-c"])), None);
+        assert_eq!(resumed_vibe_session(&cmd(&["vibe", "--yolo"])), None);
+        // A sub-agent's id is not a main session's.
+        assert_eq!(resumed_vibe_session(&cmd(&["vibe", "--resume", "child-820fb4871f44888244240aa6"])), None);
+    }
+
+    /// Locks below the launcher name its session, newest first; a stale lock
+    /// (holder started after it was acquired) is ignored, and the command
+    /// line is the fallback.
+    #[test]
+    fn vibe_session_from_locks_below_the_launcher() {
+        let me = std::process::id();
+        let mut child = if cfg!(windows) {
+            std::process::Command::new("cmd").args(["/c", "pause"]).stdin(std::process::Stdio::piped()).spawn()
+        } else {
+            std::process::Command::new("cat").stdin(std::process::Stdio::piped()).spawn()
+        }
+        .unwrap();
+        let kid = child.id();
+        // Refreshed once the child exists, so both processes are visible.
+        let mut sys = System::new().unwrap();
+        sys.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        let id = |n: u8| format!("01a2cd7f-ad59-7220-b78d-dd974d26e7{n:02x}");
+        let (a, b) = (id(1), id(2));
+        let now = SystemTime::now();
+        let old = UNIX_EPOCH + Duration::from_secs(1);
+        let launcher = |cmd: Vec<String>| VibeProcess { pid: me, cmd };
+        let children: HashMap<Pid, Vec<Pid>> = [(Pid::from_u32(me), vec![Pid::from_u32(kid)])].into();
+        let registry = |entries: &[(u32, &str, SystemTime)]| {
+            entries.iter().map(|(pid, id, at)| (*pid, (id.to_string(), *at))).collect::<HashMap<_, _>>()
+        };
+        let cmd = vec!["vibe".to_string(), "--resume".to_string(), b.clone()];
+
+        // The launcher's own lock wins over the id on its command line: that
+        // is how a `/clear` to another session is picked up.
+        assert_eq!(vibe_session(&registry(&[(me, &a, now)]), &children, &sys, &launcher(cmd.clone())), Some(a.clone()));
+        // The newest lock below the launcher wins.
+        assert_eq!(
+            vibe_session(
+                &registry(&[(me, &a, now - Duration::from_secs(1)), (kid, &b, now)]),
+                &children,
+                &sys,
+                &launcher(cmd.clone())
+            ),
+            Some(b.clone())
+        );
+        // A lock the current process could not have taken (it started after)
+        // names a reused pid: ignored, and the command line answers instead.
+        assert_eq!(vibe_session(&registry(&[(me, &a, old)]), &children, &sys, &launcher(cmd.clone())), Some(b.clone()));
+        // No lock: the command line, or nothing.
+        assert_eq!(vibe_session(&registry(&[]), &children, &sys, &launcher(cmd.clone())), Some(b.clone()));
+        assert_eq!(vibe_session(&registry(&[]), &children, &sys, &launcher(vec!["vibe".into()])), None);
+
+        drop(child.stdin.take());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Vibe runs its command shells in workers below its launcher, so its
+    /// whole tree is searched; other agents still only look at their direct
+    /// children, and another agent's subtree is left alone.
+    #[test]
+    fn vibe_commands_are_found_below_its_workers() {
+        use AgentKind::{Claude, Vibe};
+        let t = procs(&[
+            (10, 1, "bash.exe -i -l", None),
+            (20, 10, "vibe.exe --session-id x", Some(Vibe)),
+            (21, 20, "python.exe C:/tools/vibe.exe --session-id x", Some(Vibe)),
+            (22, 21, "python.exe C:/tools/vibe-app-server.exe", None),
+            (30, 22, "bash.exe -c npm run dev", None),
+            (31, 30, "node.exe vite", None),
+            // An interactive shell is not a command, and is not searched through.
+            (32, 22, "bash.exe -i", None),
+            (33, 32, "vim.exe notes.md", None),
+            // Another agent's subtree is not searched.
+            (40, 22, "claude.exe", Some(Claude)),
+            (41, 40, "bash.exe -c make", None),
+            (42, 41, "make.exe", None),
+        ]);
+        assert_eq!(t.agent_commands(20, Vibe), ["node"]);
+        assert_eq!(t.agent_commands(20, Claude), Vec::<String>::new(), "direct children only");
+        assert_eq!(t.agent_commands(40, Claude), ["make"]);
     }
 
     #[test]

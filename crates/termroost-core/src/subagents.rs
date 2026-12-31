@@ -23,6 +23,12 @@
 //! Antigravity (1.5) reports that it works until they have, so their turn
 //! ends need no second look.
 //!
+//! Mistral Vibe (3.2.10) has sub-agents on by default, and a sub-agent's
+//! result can open a new turn in the parent session. Whether its turn-end
+//! signal while background sub-agents still run needs a second look is
+//! unverified, so it gets none for now, like Codex and Antigravity: a
+//! premature turn-end alert is possible, and adding a watcher is a follow-up.
+//!
 //! Only sub-agents started since the agent's process did count: one that an
 //! earlier process left unfinished never reports back.
 
@@ -95,7 +101,7 @@ impl Watch {
         match self.kind {
             AgentKind::Claude => self.claude_running(since, millis(ended)),
             AgentKind::Grok => self.grok_running(since),
-            AgentKind::Codex | AgentKind::Antigravity => false,
+            AgentKind::Codex | AgentKind::Antigravity | AgentKind::Vibe => false,
         }
     }
 

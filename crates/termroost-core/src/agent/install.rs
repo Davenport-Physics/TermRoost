@@ -150,8 +150,10 @@ fn guarded(syntax: Syntax, program: &str, install: &str, launch: &str) -> String
         // cmd reads `a || b && c` as `a || (b && c)`.
         Syntax::Cmd => format!("(where /q {program} || {install}) && {launch}"),
         // `return` leaves the script block, so a failed install doesn't start the agent.
+        // A command that doesn't exist raises CommandNotFoundException without setting
+        // $LASTEXITCODE, so $? must be checked too, or the launch runs anyway.
         Syntax::PowerShell => format!(
-            "& {{ if (-not (Get-Command {program} -ErrorAction Ignore)) {{ {install}; if ($LASTEXITCODE) {{ return }} }}; \
+            "& {{ if (-not (Get-Command {program} -ErrorAction Ignore)) {{ {install}; if (-not $? -or $LASTEXITCODE) {{ return }} }}; \
              {launch} }}"
         ),
     }
@@ -285,7 +287,10 @@ mod tests {
             ps.starts_with("& { if (-not (Get-Command codex -ErrorAction Ignore)) { powershell -NoProfile"),
             "{ps}"
         );
-        assert!(ps.ends_with("install.ps1 | iex\"; if ($LASTEXITCODE) { return } }; codex --yolo }"), "{ps}");
+        assert!(
+            ps.ends_with("install.ps1 | iex\"; if (-not $? -or $LASTEXITCODE) { return } }; codex --yolo }"),
+            "{ps}"
+        );
         let cmd = install_line(AgentKind::Claude, shell(Syntax::Cmd, true), "claude");
         assert!(cmd.starts_with("(where /q claude || powershell -NoProfile"), "{cmd}");
         assert!(cmd.ends_with("install.ps1 | iex\") && claude"), "{cmd}");
@@ -343,6 +348,11 @@ mod tests {
             assert_eq!(out.split_whitespace().collect::<Vec<_>>(), ["LAUNCHED"], "{syntax:?}");
             let out = run(syntax, &line(missing, fail)).unwrap();
             assert_eq!(out.trim(), "", "{syntax:?}: a failed install starts nothing");
+            // An installer that doesn't exist at all: PowerShell raises
+            // CommandNotFoundException without setting $LASTEXITCODE, which
+            // the guard must catch all the same.
+            let out = run(syntax, &line(missing, "terminalrooster-no-such-installer")).unwrap();
+            assert_eq!(out.trim(), "", "{syntax:?}: a missing installer starts nothing");
         }
     }
 

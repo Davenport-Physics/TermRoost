@@ -11,6 +11,7 @@ The server is **off by default**. While it is off, agents can't reach the app.
    - **Claude Code:** `claude mcp add --scope user terminalrooster -- "<path to terminalrooster>" mcp`
    - **Codex:** `codex mcp add terminalrooster -- "<path to terminalrooster>" mcp`
    - **Antigravity:** `agy mcp add terminalrooster -- "<path to terminalrooster>" mcp`
+   - **Mistral Vibe:** `vibe mcp add terminalrooster --transport stdio --command "<path to terminalrooster>" --arg mcp`
 
    Any other agent that runs stdio MCP servers can start `terminalrooster mcp` the same way.
 

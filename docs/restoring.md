@@ -40,6 +40,7 @@ Flags like `--continue` or `resume --last` simply grab the latest conversation i
 | Grok | `~/.grok/active_sessions.json` (`pid` → `session_id`) | `grok --resume <id>` |
 | Codex | `~/.codex/state_*.sqlite` (newest user thread in the working directory started after the process, or the ID in `codex resume <id>`) | `codex resume <id>` |
 | Antigravity | Open lock/DB file on Linux (`~/.gemini/antigravity-cli/presence/<id>.lock`, `conversations/<id>.db`), `~/.gemini/antigravity-cli/conversation_summaries.db`, or the ID in `agy --resume <id>` / `--conversation <id>` | `agy --resume <id>` |
+| Mistral Vibe | `~/.vibe/logs/session/active/<id>.lock.json` (holder `pid` → `session_id`; sub-agent and maintenance leases ignored), or the ID in `vibe --resume <id>` / `vibe --session-id <id>` | `vibe --resume <id>` |
 
 ### Details
 

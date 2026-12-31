@@ -75,12 +75,14 @@ Agents running on the other computer can use [Terminal Rooster's tools](mcp.md) 
 - **Claude Code:** `claude mcp add --scope user terminalrooster -- ~/.terminalrooster/terminalrooster-mcp`
 - **Codex:** `codex mcp add terminalrooster -- ~/.terminalrooster/terminalrooster-mcp`
 - **Antigravity:** `agy mcp add terminalrooster -- ~/.terminalrooster/terminalrooster-mcp`
+- **Mistral Vibe:** `vibe mcp add terminalrooster --transport stdio --command ~/.terminalrooster/terminalrooster-mcp`
 
 On a Windows computer it is a program rather than a script, started with `mcp`:
 
 - **Claude Code:** `claude mcp add --scope user terminalrooster -- "%USERPROFILE%\.terminalrooster\mcp\terminalrooster-mcp.exe" mcp`
 - **Codex:** `codex mcp add terminalrooster -- "%USERPROFILE%\.terminalrooster\mcp\terminalrooster-mcp.exe" mcp`
 - **Antigravity:** `agy mcp add terminalrooster -- "%USERPROFILE%\.terminalrooster\mcp\terminalrooster-mcp.exe" mcp`
+- **Mistral Vibe:** `vibe mcp add terminalrooster --transport stdio --command "%USERPROFILE%\.terminalrooster\mcp\terminalrooster-mcp.exe" --arg mcp`
 
 (In PowerShell, write `$env:USERPROFILE` for `%USERPROFILE%`.)
 

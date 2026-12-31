@@ -4,7 +4,7 @@
 
 # Terminal Rooster
 
-A project-based terminal manager for running coding agents (Claude Code, Codex, Grok, Antigravity, and others) side by side.
+A project-based terminal manager for running coding agents (Claude Code, Codex, Grok, Antigravity, Mistral Vibe, and others) side by side.
 
 *Also called TR, TermRoost, or Rooster.*
 

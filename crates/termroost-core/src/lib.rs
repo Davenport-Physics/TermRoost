@@ -55,7 +55,7 @@ pub use codex_hook::CodexHookStatus;
 pub use command::{Command, Event, Outcome};
 pub use detect::{AgentHomes, ObservedAgent, Program};
 pub use error::{Error, Result};
-pub use follow::{Follow, Followed};
+pub use follow::{Follow, FollowChoice, Followed};
 pub use host::HostCommand;
 pub use layout::{Axis, Layout};
 pub use model::*;
@@ -477,10 +477,14 @@ impl Core {
             // (after a /clear).
             let has_key = |a: &AgentSession| obs.session_id == a.session_id || runs_with_key;
             let same_kind = old.filter(|a| a.kind == obs.kind && (!a.asks_key || has_key(a)));
+            // Only Codex can be running before it names its thread. A Vibe
+            // observed without an id may have just run /clear: keeping the
+            // previous session would follow the session it left behind.
+            let inherited_session =
+                (obs.kind == AgentKind::Codex).then(|| same_kind.and_then(|a| a.session_id.clone())).flatten();
             AgentSession {
                 kind: obs.kind,
-                // A Codex without a thread yet keeps the session it was resumed into.
-                session_id: obs.session_id.clone().or_else(|| same_kind.and_then(|a| a.session_id.clone())),
+                session_id: obs.session_id.clone().or(inherited_session),
                 args: same_kind.map(|a| a.args.clone()).unwrap_or_default(),
                 // Or else it would be resumed with the user's login.
                 asks_key: same_kind.is_some_and(|a| a.asks_key)
@@ -772,7 +776,18 @@ impl Core {
                 Ok(Outcome::None)
             }
             C::SetProjectDir { project, working_dir } => {
-                let p = self.state.project_mut(project).ok_or(Error::NotFound("project"))?;
+                let changes = !git::same_path(
+                    &self.state.project(project).ok_or(Error::NotFound("project"))?.working_dir,
+                    &working_dir,
+                );
+                if changes
+                    && self.state.tabs_of(project).any(|tab| tab.working_dir.is_none() && self.tab_has_follow_view(tab))
+                {
+                    return Err(Error::Invalid(
+                        "the project folder cannot change while one of its sessions shows sub-agents".into(),
+                    ));
+                }
+                let p = self.state.project_mut(project).expect("checked");
                 p.working_dir = working_dir;
                 ops.push(StoreOp::UpsertProject(p.clone()));
                 Ok(Outcome::None)
@@ -949,6 +964,51 @@ impl Core {
                 }
                 Ok(Outcome::Tab(tab))
             }
+            C::FollowTab { tab, follow } => {
+                let (panes, working_dir) = {
+                    let tab = self.state.tab(tab).ok_or(Error::NotFound("session"))?;
+                    (tab.layout.panes(), self.state.tab_working_dir(tab))
+                };
+                if !git::same_path(&working_dir, &follow.folder) || follow::home(follow.agent, &self.homes).is_none() {
+                    return Err(Error::Invalid("the follow view does not match this local session".into()));
+                }
+                for pane in &panes {
+                    let p = self.state.pane(*pane).ok_or(Error::NotFound("terminal"))?;
+                    if self.remote_of(*pane).is_some()
+                        || self.terminal(*pane).is_some()
+                        || p.run.is_some()
+                        || p.agent.is_some()
+                        || p.keep_running
+                    {
+                        return Err(Error::Invalid(
+                            "only a session with no started terminals or saved state can follow sub-agents".into(),
+                        ));
+                    }
+                    match p.follow.as_ref() {
+                        // The same view saved by an earlier run: start its reader
+                        // again without selecting it or displacing anything.
+                        Some(existing) if existing.as_ref() == follow.as_ref() => {}
+                        Some(_) => {
+                            return Err(Error::Invalid(
+                                "the session already follows sub-agents of another agent or session".into(),
+                            ));
+                        }
+                        None if self.restored.contains(pane) => {
+                            return Err(Error::Invalid(
+                                "only a session with no started terminals or saved state can follow sub-agents".into(),
+                            ));
+                        }
+                        None => {}
+                    }
+                }
+                for pane in panes {
+                    let p = self.state.panes.get_mut(&pane).expect("checked above");
+                    p.follow = Some(follow.clone());
+                    ops.push(StoreOp::UpsertPane(p.clone()));
+                    self.ensure_session(pane, GridSize::default());
+                }
+                Ok(Outcome::None)
+            }
             C::RenameTab { tab, title } => {
                 let title = non_empty(&title, "session name")?;
                 let t = self.state.tab_mut(tab).ok_or(Error::NotFound("session"))?;
@@ -957,8 +1017,20 @@ impl Core {
                 Ok(Outcome::None)
             }
             C::SetTabDir { tab, working_dir } => {
-                let t = self.state.tab_mut(tab).ok_or(Error::NotFound("session"))?;
-                t.working_dir = working_dir.filter(|d| !d.as_os_str().is_empty());
+                let t = self.state.tab(tab).ok_or(Error::NotFound("session"))?;
+                let next = working_dir.filter(|d| !d.as_os_str().is_empty());
+                let current = self.state.tab_working_dir(t);
+                let next_dir = next
+                    .clone()
+                    .or_else(|| self.state.project(t.project).map(|project| project.working_dir.clone()))
+                    .unwrap_or_else(|| current.clone());
+                if self.tab_has_follow_view(t) && !git::same_path(&current, &next_dir) {
+                    return Err(Error::Invalid(
+                        "a session showing sub-agents cannot change its working directory".into(),
+                    ));
+                }
+                let t = self.state.tab_mut(tab).expect("checked");
+                t.working_dir = next;
                 ops.push(StoreOp::UpsertTab(t.clone()));
                 Ok(Outcome::None)
             }
@@ -966,6 +1038,9 @@ impl Core {
                 let t = self.state.tab(tab).ok_or(Error::NotFound("session"))?;
                 if self.state.tab_working_dir(t) == working_dir {
                     return Ok(Outcome::Relocated { left_running: 0 });
+                }
+                if self.tab_has_follow_view(t) {
+                    return Err(Error::Invalid("a session showing sub-agents cannot be relocated".into()));
                 }
                 let follows_project = self.state.project(t.project).is_some_and(|p| p.working_dir == working_dir);
                 let panes = t.layout.panes();
@@ -1770,13 +1845,17 @@ impl Core {
             self.bg.ptys.clone(),
         );
         let restored = self.restored.remove(&pane);
-        // All of what they did so far shows again, too.
-        if let Some(follow) = self.state.pane(pane).and_then(|p| p.follow.as_deref()) {
-            let home = match follow.agent {
-                AgentKind::Antigravity => self.homes.antigravity.clone(),
-                _ => self.homes.claude.clone(),
-            };
-            follow::start(follow.clone(), home, &handle);
+        // All of what they did so far shows again, too. A remote or
+        // unsupported record takes the ordinary launch path below: these
+        // readers use this computer's files and processes.
+        let follow = self
+            .state
+            .pane(pane)
+            .and_then(|p| p.follow.as_deref())
+            .filter(|_| self.remote_of(pane).is_none())
+            .and_then(|follow| follow::home(follow.agent, &self.homes).map(|home| (follow, home)));
+        if let Some((follow, home)) = follow {
+            follow::start(follow.clone(), home.to_path_buf(), &handle);
             self.bg.sessions.lock().unwrap().insert(pane, handle.clone());
             return handle;
         }
@@ -1813,38 +1892,90 @@ impl Core {
         handle
     }
 
+    /// Whether any terminal of `tab` shows a read-only sub-agent view.
+    fn tab_has_follow_view(&self, tab: &Tab) -> bool {
+        tab.layout.panes().into_iter().any(|pane| self.state.pane(pane).is_some_and(|pane| pane.follow.is_some()))
+    }
+
     /// What a terminal is to follow to show the work that the sub-agents of
     /// the agent in `pane` do in `folder`. `None` when there is no telling:
-    /// for other agents than Claude Code or Antigravity, and on a remote host.
+    /// for agents other than Claude Code, Antigravity or Mistral Vibe, and on
+    /// a remote host. See [`Self::follow_choice`] when an unresolved supported
+    /// agent must not be mistaken for an ordinary shell.
     pub fn sub_agents_of(&self, pane: PaneId, folder: &std::path::Path) -> Option<Follow> {
+        match self.follow_choice(pane, folder) {
+            FollowChoice::Follow(follow) => Some(follow),
+            FollowChoice::OrdinaryShell | FollowChoice::Unresolved(_) => None,
+        }
+    }
+
+    /// What opening a session in `folder` should do for the agent in `pane`:
+    /// follow a resolved supported session, use an ordinary shell, or wait for
+    /// a live supported agent to reveal the session it is in now.
+    pub fn follow_choice(&self, pane: PaneId, folder: &std::path::Path) -> FollowChoice {
         if self.remote_of(pane).is_some() {
-            return None;
+            return FollowChoice::OrdinaryShell;
         }
-        let recorded = self.state.pane(pane)?.agent.as_ref();
+        let recorded = self.state.pane(pane).and_then(|pane| pane.agent.clone());
+        let vibe_recorded = recorded.as_ref().is_some_and(|agent| agent.kind == AgentKind::Vibe);
+        // Vibe's /clear keeps the process but changes its session id. Prefer
+        // what is alive now, including an unsupported replacement, over a
+        // stale Vibe record. Other agents keep their recorded-first behavior.
+        let live = if vibe_recorded { self.live_agent(pane) } else { None };
+        if vibe_recorded && let Some(observed) = live.as_ref() {
+            return self.observed_choice(observed, folder);
+        }
         if let Some(agent) = recorded {
-            if !matches!(agent.kind, AgentKind::Claude | AgentKind::Antigravity) {
-                return None;
+            if follow::home(agent.kind, &self.homes).is_none() {
+                return FollowChoice::OrdinaryShell;
             }
-            if let Some(session) = agent.session_id.clone() {
-                return Some(Follow { agent: agent.kind, folder: folder.to_path_buf(), session });
+            if let Some(session) = agent.session_id {
+                return FollowChoice::Follow(Follow { agent: agent.kind, folder: folder.to_path_buf(), session });
+            }
+            if vibe_recorded {
+                // A Vibe record without an id and without a live observation
+                // cannot be followed: retry instead of silently opening a
+                // shell in its place.
+                return FollowChoice::Unresolved(AgentKind::Vibe);
             }
         }
-        // Antigravity's conversation id (and agents started by hand) are
+        // Antigravity's conversation id and agents started by hand are
         // discovered on periodic scans; if the agent calls before the next
-        // tick, inspect live terminals right away.
+        // tick, inspect live terminals right away. A recorded Vibe already
+        // scanned above; no live agent then leaves its record as a fallback.
+        let observed = if vibe_recorded { live } else { self.live_agent(pane) };
+        match observed {
+            Some(observed) => self.observed_choice(&observed, folder),
+            None if vibe_recorded => FollowChoice::Unresolved(AgentKind::Vibe),
+            None => FollowChoice::OrdinaryShell,
+        }
+    }
+
+    fn live_agent(&self, pane: PaneId) -> Option<ObservedAgent> {
         let shells: Vec<(PaneId, u32)> =
             self.bg.sessions.lock().unwrap().values().filter_map(|h| Some((h.pane(), h.shell_pid()?))).collect();
         if !shells.iter().any(|(p, _)| *p == pane) {
             return None;
         }
-        let found = detect::Detector::new(self.homes.clone()).scan(&shells);
-        let obs = found.into_iter().find_map(|(p, a)| (p == pane).then_some(a).flatten())?;
-        if matches!(obs.kind, AgentKind::Claude | AgentKind::Antigravity)
-            && let Some(session) = obs.session_id
-        {
-            return Some(Follow { agent: obs.kind, folder: folder.to_path_buf(), session });
+        detect::Detector::new(self.homes.clone())
+            .scan(&shells)
+            .into_iter()
+            .find_map(|(p, agent)| (p == pane).then_some(agent).flatten())
+    }
+
+    fn observed_choice(&self, observed: &ObservedAgent, folder: &std::path::Path) -> FollowChoice {
+        if follow::home(observed.kind, &self.homes).is_none() {
+            return FollowChoice::OrdinaryShell;
         }
-        None
+        match &observed.session_id {
+            Some(session) => FollowChoice::Follow(Follow {
+                agent: observed.kind,
+                folder: folder.to_path_buf(),
+                session: session.clone(),
+            }),
+            None if observed.kind == AgentKind::Vibe => FollowChoice::Unresolved(AgentKind::Vibe),
+            None => FollowChoice::OrdinaryShell,
+        }
     }
 
     /// Has the pane run a shell again, once one is started, instead of

@@ -17,7 +17,9 @@ use termroost_core::detect;
 use termroost_core::files::FsError;
 use termroost_core::git::{self, Branch, BranchStanding, Head, Repo};
 use termroost_core::mcp::{BranchChoice, Call, Guidance, Listener, Tool, ToolResult};
-use termroost_core::{AppState, Command, Machine, Outcome, PaneId, ProjectId, Tab, TabId, TaskId};
+use termroost_core::{
+    AppState, Command, Follow, FollowChoice, Machine, Outcome, PaneId, ProjectId, Tab, TabId, TaskId,
+};
 
 use crate::app::{App, Message};
 use crate::branches::unmerged_label;
@@ -672,27 +674,123 @@ impl App {
             Ok(head) => head,
             Err(why) => return refused(why),
         };
+        {
+            let s = self.core.state();
+            if s.project(project).is_none() {
+                return refused(format!("The project {project} was closed meanwhile."));
+            }
+        }
+        let terminal = self.callers_terminal(&call.ancestors, call.host.as_deref());
+        let follow = match terminal.map(|pane| self.core.follow_choice(pane, &path)) {
+            Some(FollowChoice::Follow(follow)) => Some(Box::new(follow)),
+            Some(FollowChoice::Unresolved(kind)) => {
+                return refused(format!(
+                    "{} is running, but Terminal Rooster cannot tell which session it is in yet. No session was \
+                     opened; try again once its session id is known.",
+                    kind.label()
+                ));
+            }
+            Some(FollowChoice::OrdinaryShell) | None => None,
+        };
+        let duplicates: Vec<TabId> = {
+            let s = self.core.state();
+            s.tabs_of(project).filter(|tab| git::same_path(&s.tab_working_dir(tab), &path)).map(|tab| tab.id).collect()
+        };
+        if let Some(wanted) = follow.as_deref() {
+            // One matching active view is enough. It must be following the
+            // requested agent and session, not merely have a saved follow
+            // record: a different agent or a view that fell back to a shell
+            // does not show this agent's sub-agents.
+            let active = {
+                let s = self.core.state();
+                duplicates.iter().find_map(|id| {
+                    let tab = s.tab(*id)?;
+                    let following = tab.layout.panes().into_iter().any(|pane| {
+                        let Some(record) = s.pane(pane) else { return false };
+                        let Some(existing) = record.follow.as_deref() else { return false };
+                        same_follow(existing, wanted)
+                            && self.core.terminal(pane).is_some_and(|handle| handle.following().is_some())
+                    });
+                    following.then(|| (*id, session_name(s, tab)))
+                })
+            };
+            if let Some((id, named)) = active {
+                call.answer(ToolResult::ok(format!(
+                    "The session {named} (id {}) works in {} already. Nothing was opened.",
+                    id.0,
+                    path.display()
+                )));
+                return Task::none();
+            }
+            // A waiting ordinary session can be converted without displacing
+            // anything. Try every matching tab: an earlier started one must
+            // not hide a later waiting one.
+            let mut refused: Option<String> = None;
+            for id in &duplicates {
+                self.error = None;
+                let converted = self.dispatch(Command::FollowTab { tab: *id, follow: Box::new(wanted.clone()) });
+                if refused.is_none() {
+                    refused = self.error.clone();
+                }
+                if converted.is_some() {
+                    let s = self.core.state();
+                    let named = s.tab(*id).map(|tab| session_name(s, tab)).unwrap_or_default();
+                    call.answer(ToolResult::ok(format!(
+                        "The session {named} (id {}) works in {} already. Its waiting terminals now show what your \
+                         sub-agents do there. Nothing else was opened.",
+                        id.0,
+                        path.display()
+                    )));
+                    return Task::none();
+                }
+            }
+            if let Some(id) = duplicates.first().copied() {
+                let named = {
+                    let s = self.core.state();
+                    s.tab(id).map(|tab| session_name(s, tab)).unwrap_or_default()
+                };
+                let why = refused
+                    .or_else(|| self.error.clone())
+                    .unwrap_or_else(|| "no matching waiting terminal could be converted".into());
+                call.answer(ToolResult::error(format!(
+                    "The session {named} (id {}) works in {} already, but no compatible read-only sub-agent view is \
+                     active and its terminals were left unchanged: {why}. Nothing was opened.",
+                    id.0,
+                    path.display()
+                )));
+                return Task::none();
+            }
+        } else {
+            // No follow view is wanted. An ordinary session in the folder is
+            // still enough; a read-only follow view is not an ordinary shell.
+            let ordinary = {
+                let s = self.core.state();
+                duplicates.iter().find_map(|id| {
+                    let tab = s.tab(*id)?;
+                    let ordinary = tab
+                        .layout
+                        .panes()
+                        .into_iter()
+                        .any(|pane| s.pane(pane).is_some_and(|record| record.follow.is_none()));
+                    ordinary.then(|| (*id, session_name(s, tab)))
+                })
+            };
+            if let Some((id, named)) = ordinary {
+                call.answer(ToolResult::ok(format!(
+                    "The session {named} (id {}) works in {} already. Nothing was opened.",
+                    id.0,
+                    path.display()
+                )));
+                return Task::none();
+            }
+        }
         let s = self.core.state();
-        if s.project(project).is_none() {
-            return refused(format!("The project {project} was closed meanwhile."));
-        }
-        // One session in a folder is enough to follow it.
-        if let Some(t) = s.tabs_of(project).find(|t| git::same_path(&s.tab_working_dir(t), &path)) {
-            call.answer(ToolResult::ok(format!(
-                "The session {} (id {}) works in {} already. Nothing was opened.",
-                session_name(s, t),
-                t.id.0,
-                path.display()
-            )));
-            return Task::none();
-        }
         let title = title
             .or(match head {
                 Some(Head::Branch(branch)) => Some(branch),
                 _ => None,
             })
             .or_else(|| path.file_name().map(|n| n.to_string_lossy().into_owned()));
-        let terminal = self.callers_terminal(&call.ancestors, call.host.as_deref());
         let own = terminal.and_then(|pane| s.pane(pane)).map(|p| p.tab).filter(|t| {
             // A session of another project has no place in this one's list.
             s.tab(*t).is_some_and(|t| t.project == project)
@@ -704,7 +802,6 @@ impl App {
             ids[at..].iter().take_while(opened_here).last().copied().unwrap_or(own)
         });
         // What its sub-agents do there shows, rather than a shell.
-        let follow = terminal.and_then(|pane| self.core.sub_agents_of(pane, &path)).map(Box::new);
         let agent = terminal
             .and_then(|pane| Some(s.pane(pane)?.agent.as_ref()?.kind.label()))
             .or_else(|| follow.as_ref().map(|f| f.agent.label()));
@@ -982,6 +1079,13 @@ fn as_listed(machine: &Machine, path: &Path, root: &Path) -> PathBuf {
         Ok(inside) if !inside.as_os_str().is_empty() => root.join(inside),
         _ => path.to_path_buf(),
     }
+}
+
+/// Whether two follow views read the same agent's session in the same folder.
+fn same_follow(existing: &Follow, wanted: &Follow) -> bool {
+    existing.agent == wanted.agent
+        && existing.session == wanted.session
+        && git::same_path(&existing.folder, &wanted.folder)
 }
 
 /// "agents (TermRoost)".
@@ -2166,6 +2270,309 @@ mod tests {
         let _ = app.update(Message::Split(pane, termroost_core::Axis::Horizontal));
         assert_eq!(app.core.state().tab(tab).unwrap().layout.panes().len(), 2);
         assert_eq!(handle.following(), Some(vec![]));
+    }
+
+    #[test]
+    fn a_session_vibe_opens_shows_its_sub_agents() {
+        const SESSION: &str = "01a2cf67-d3db-7591-8974-06682c84a56c";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature"]) {
+            return eprintln!("git not available; skipping");
+        }
+        app.prefs.notify_agents = Level::Prominent;
+        let (own, from) = session_of(&app, projects[0]);
+        let pane = app.core.state().tab(own).unwrap().layout.first_pane();
+        app.core.apply_event(&termroost_core::Event::AgentObserved {
+            pane,
+            agent: Some(termroost_core::ObservedAgent {
+                kind: termroost_core::AgentKind::Vibe,
+                session_id: Some(SESSION.into()),
+                pid: 0,
+            }),
+        });
+        let worktree = dir.path().join("app-feature");
+        let opened = opens_session(&mut app, &worktree, None, None, &from);
+        assert!(!opened.is_error && opened.text.contains("shows what your sub-agents do there"), "{opened:?}");
+        assert_eq!(popped_up(&app), ["Mistral Vibe opened a session: In app-feature (feature · app)"]);
+
+        let tab = tab_called(&app, "feature");
+        let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
+        let follow = app.core.state().pane(pane).unwrap().follow.clone().expect("shows them");
+        assert_eq!(follow.agent, termroost_core::AgentKind::Vibe);
+        assert_eq!(follow.folder, worktree);
+        assert_eq!(follow.session, SESSION);
+        let handle = app.core.terminal(pane).expect("at once");
+        assert_eq!(handle.following(), Some(vec![]));
+
+        let _ = app.update(Message::SelectTab(tab));
+        let mut ui = iced_test::simulator(app.view());
+        assert!(ui.find("Start agent").is_err());
+        drop(ui);
+        let _ = app.update(Message::Split(pane, termroost_core::Axis::Horizontal));
+        assert_eq!(app.core.state().tab(tab).unwrap().layout.panes().len(), 2);
+        assert_eq!(handle.following(), Some(vec![]));
+    }
+
+    #[test]
+    fn a_repeated_vibe_open_upgrades_only_a_waiting_session() {
+        const SESSION: &str = "01a2cf67-d3db-7591-8974-06682c84a56c";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature", "fix"]) {
+            return eprintln!("git not available; skipping");
+        }
+        let (own, from) = session_of(&app, projects[0]);
+        let own_pane = app.core.state().tab(own).unwrap().layout.first_pane();
+        app.core.apply_event(&termroost_core::Event::AgentObserved {
+            pane: own_pane,
+            agent: Some(termroost_core::ObservedAgent {
+                kind: termroost_core::AgentKind::Vibe,
+                session_id: Some(SESSION.into()),
+                pid: 0,
+            }),
+        });
+
+        let waiting = dir.path().join("app-feature");
+        let added = Command::AddTab {
+            project: projects[0],
+            title: Some("feature".into()),
+            working_dir: Some(waiting.clone()),
+            after: None,
+            follow: None,
+        };
+        let Some(Outcome::Tab(tab)) = app.dispatch(added) else { panic!("no waiting session") };
+        let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
+        assert!(app.core.terminal(pane).is_none());
+        let opened = opens_session(&mut app, &waiting, None, None, &from);
+        assert!(!opened.is_error && opened.text.contains("waiting terminals"), "{opened:?}");
+        let handle = app.core.terminal(pane).expect("the follow view starts");
+        assert_eq!(handle.following(), Some(vec![]));
+        assert!(!handle.is_running());
+        assert_eq!(app.core.state().pane(pane).unwrap().follow.as_ref().map(|f| f.session.as_str()), Some(SESSION));
+
+        let running = dir.path().join("app-fix");
+        let created =
+            Command::CreateTab { project: projects[0], title: Some("fix".into()), working_dir: Some(running.clone()) };
+        let Some(Outcome::Tab(tab)) = app.dispatch(created) else { panic!("no running session") };
+        let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
+        let handle = app.core.terminal(pane).expect("the ordinary shell starts");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while handle.shell_pid().is_none() {
+            assert!(std::time::Instant::now() < until, "a shell");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let opened = opens_session(&mut app, &running, None, None, &from);
+        assert!(opened.is_error && opened.text.contains("left unchanged"), "{opened:?}");
+        assert!(handle.is_running());
+        assert_eq!(handle.following(), None);
+        assert!(app.core.state().pane(pane).unwrap().follow.is_none());
+    }
+
+    #[test]
+    fn an_unresolved_vibe_session_does_not_open_an_ordinary_shell() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature"]) {
+            return eprintln!("git not available; skipping");
+        }
+        let (own, from) = session_of(&app, projects[0]);
+        let pane = app.core.state().tab(own).unwrap().layout.first_pane();
+        app.core.apply_event(&termroost_core::Event::AgentObserved {
+            pane,
+            agent: Some(termroost_core::ObservedAgent {
+                kind: termroost_core::AgentKind::Vibe,
+                session_id: None,
+                pid: 0,
+            }),
+        });
+        let before = app.core.state().tabs_of(projects[0]).count();
+        let worktree = dir.path().join("app-feature");
+        let opened = opens_session(&mut app, &worktree, None, None, &from);
+        assert!(opened.is_error && opened.text.contains("cannot tell which session"), "{opened:?}");
+        assert_eq!(app.core.state().tabs_of(projects[0]).count(), before, "nothing was opened");
+        assert!(
+            app.core.state().panes.values().all(|pane| pane.follow.is_none()),
+            "no follow view was invented either"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_follow_view_must_match_the_requested_agent_and_session() {
+        const VIBE: &str = "01a2cf67-d3db-7591-8974-06682c84a56c";
+        const CLAUDE: &str = "0b7e0c4e-1d8f-4a43-9a43-1f0c3f9b2a11";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature"]) {
+            return eprintln!("git not available; skipping");
+        }
+        let (own, from) = session_of(&app, projects[0]);
+        let own_pane = app.core.state().tab(own).unwrap().layout.first_pane();
+        app.core.apply_event(&termroost_core::Event::AgentObserved {
+            pane: own_pane,
+            agent: Some(termroost_core::ObservedAgent {
+                kind: termroost_core::AgentKind::Vibe,
+                session_id: Some(VIBE.into()),
+                pid: 0,
+            }),
+        });
+        let worktree = dir.path().join("app-feature");
+        let existing =
+            Follow { agent: termroost_core::AgentKind::Claude, folder: worktree.clone(), session: CLAUDE.into() };
+        let added = Command::AddTab {
+            project: projects[0],
+            title: Some("feature".into()),
+            working_dir: Some(worktree.clone()),
+            after: None,
+            follow: Some(Box::new(existing.clone())),
+        };
+        let Some(Outcome::Tab(tab)) = app.dispatch(added) else { panic!("no existing view") };
+        let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
+        let handle = app.core.terminal(pane).expect("the existing view starts");
+        assert_eq!(handle.following(), Some(vec![]));
+
+        let before = app.core.state().tabs_of(projects[0]).count();
+        let opened = opens_session(&mut app, &worktree, None, None, &from);
+        assert!(opened.is_error && opened.text.contains("left unchanged"), "{opened:?}");
+        assert_eq!(app.core.state().tabs_of(projects[0]).count(), before);
+        assert_eq!(app.core.state().pane(pane).unwrap().follow.as_deref(), Some(&existing));
+        assert_eq!(handle.following(), Some(vec![]), "the existing reader is untouched");
+    }
+
+    #[test]
+    fn a_saved_vibe_view_resumes_after_a_restart() {
+        const SESSION: &str = "01a2cf67-d3db-7591-8974-06682c84a56c";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature"]) {
+            return eprintln!("git not available; skipping");
+        }
+        let project = projects[0];
+        let own = app.core.state().tabs_of(project).next().unwrap().id;
+        let own_pane = app.core.state().tab(own).unwrap().layout.first_pane();
+        app.core.apply_event(&termroost_core::Event::AgentObserved {
+            pane: own_pane,
+            agent: Some(termroost_core::ObservedAgent {
+                kind: termroost_core::AgentKind::Vibe,
+                session_id: Some(SESSION.into()),
+                pid: 0,
+            }),
+        });
+        let worktree = dir.path().join("app-feature");
+        let follow =
+            Follow { agent: termroost_core::AgentKind::Vibe, folder: worktree.clone(), session: SESSION.into() };
+        let added = Command::AddTab {
+            project,
+            title: Some("feature".into()),
+            working_dir: Some(worktree.clone()),
+            after: None,
+            follow: Some(Box::new(follow)),
+        };
+        let Some(Outcome::Tab(tab)) = app.dispatch(added) else { panic!("no follow view") };
+        let pane = app.core.state().tab(tab).unwrap().layout.first_pane();
+        assert!(app.core.terminal(pane).unwrap().following().is_some());
+        drop(app);
+
+        // The app starts again with the saved tab but no reader. Starting the
+        // agent's own session gives it the shell the agent calls through.
+        let agents = dir.path().join("agent-homes");
+        let config = Config {
+            data_dir: Some(dir.path().join("data")),
+            agent_homes: termroost_core::AgentHomes {
+                claude: agents.join("claude"),
+                codex: agents.join("codex"),
+                grok: agents.join("grok"),
+                antigravity: agents.join("antigravity"),
+                vibe: agents.join("vibe"),
+            },
+            ..Default::default()
+        };
+        let core = Core::open(config).unwrap();
+        let mut app = App::new(core, None).0;
+        assert!(app.core.terminal(pane).is_none(), "a reader waits for the session to be shown");
+        app.core.dispatch(Command::SelectTab(own)).unwrap();
+        let terminal = app.core.terminal(own_pane).expect("the agent's shell starts again");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let pid = loop {
+            if let Some(pid) = terminal.shell_pid() {
+                break pid;
+            }
+            assert!(std::time::Instant::now() < until, "a shell");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        app.core.apply_event(&termroost_core::Event::AgentObserved {
+            pane: own_pane,
+            agent: Some(termroost_core::ObservedAgent {
+                kind: termroost_core::AgentKind::Vibe,
+                session_id: Some(SESSION.into()),
+                pid: 0,
+            }),
+        });
+        let before = app.core.state().tabs_of(project).count();
+        let opened = opens_session(&mut app, &worktree, None, None, &[pid]);
+        assert!(!opened.is_error, "{opened:?}");
+        assert_eq!(app.core.state().tabs_of(project).count(), before, "no second view is opened");
+        let handle = app.core.terminal(pane).expect("the saved view starts");
+        assert!(handle.following().is_some());
+    }
+
+    #[test]
+    fn a_started_duplicate_does_not_hide_a_waiting_one() {
+        const SESSION: &str = "01a2cf67-d3db-7591-8974-06682c84a56c";
+        let dir = tempfile::tempdir().unwrap();
+        let (mut app, projects) = app_with(dir.path(), &["app"]);
+        if !repo_with_worktrees(&dir.path().join("app"), &["feature"]) {
+            return eprintln!("git not available; skipping");
+        }
+        let (own, from) = session_of(&app, projects[0]);
+        let own_pane = app.core.state().tab(own).unwrap().layout.first_pane();
+        app.core.apply_event(&termroost_core::Event::AgentObserved {
+            pane: own_pane,
+            agent: Some(termroost_core::ObservedAgent {
+                kind: termroost_core::AgentKind::Vibe,
+                session_id: Some(SESSION.into()),
+                pid: 0,
+            }),
+        });
+        let worktree = dir.path().join("app-feature");
+        let created = Command::CreateTab {
+            project: projects[0],
+            title: Some("started".into()),
+            working_dir: Some(worktree.clone()),
+        };
+        let Some(Outcome::Tab(started)) = app.dispatch(created) else { panic!("no started session") };
+        let started_pane = app.core.state().tab(started).unwrap().layout.first_pane();
+        let started_handle = app.core.terminal(started_pane).expect("the ordinary shell starts");
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while started_handle.shell_pid().is_none() {
+            assert!(std::time::Instant::now() < until, "a shell");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let pid = started_handle.shell_pid();
+        let waiting = Command::AddTab {
+            project: projects[0],
+            title: Some("waiting".into()),
+            working_dir: Some(worktree.clone()),
+            after: None,
+            follow: None,
+        };
+        let Some(Outcome::Tab(waiting)) = app.dispatch(waiting) else { panic!("no waiting session") };
+        let waiting_pane = app.core.state().tab(waiting).unwrap().layout.first_pane();
+        assert!(app.core.terminal(waiting_pane).is_none());
+
+        let before = app.core.state().tabs_of(projects[0]).count();
+        let opened = opens_session(&mut app, &worktree, None, None, &from);
+        assert!(!opened.is_error && opened.text.contains("waiting terminals"), "{opened:?}");
+        assert_eq!(app.core.state().tabs_of(projects[0]).count(), before);
+        assert_eq!(started_handle.shell_pid(), pid);
+        assert!(started_handle.is_running(), "the started shell was not stopped");
+        assert_eq!(app.core.state().pane(started_pane).unwrap().follow, None);
+        let waiting_handle = app.core.terminal(waiting_pane).expect("the waiting view starts");
+        assert_eq!(waiting_handle.following(), Some(vec![]));
+        assert_eq!(
+            app.core.state().pane(waiting_pane).unwrap().follow.as_ref().map(|f| f.session.as_str()),
+            Some(SESSION)
+        );
     }
 
     #[test]

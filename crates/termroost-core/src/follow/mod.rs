@@ -13,6 +13,9 @@
 //!   `not_fully_idle`, `killed`), and appends their steps to
 //!   `<agy home>/brain/<id>/.system_generated/logs/transcript_full.jsonl`
 //!   (and `transcript.jsonl`; seen with `cli-1.6.0`).
+//! * **Mistral Vibe** (`vibe`) records child sessions under
+//!   `<vibe home>/logs/session/unified/<id>`, with manifest-referenced history
+//!   chunks and a live projection journal (unified-session-store v1, minor 10).
 //!
 //! A sub-agent may be started in the worktree directly (Antigravity's
 //! `Workspace: "branch"` / `"share"`), or in its parent's folder and told to
@@ -23,6 +26,7 @@ mod antigravity;
 mod names;
 mod page;
 mod transcript;
+mod vibe;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,18 +43,35 @@ use antigravity::{AgyReader, Roles};
 use names::Names;
 use page::Page;
 use transcript::Reader;
+use vibe::{Children, VibeReader};
 
 /// How often the transcripts are looked at.
 const TICK: Duration = Duration::from_millis(300);
 /// Every how many ticks new sub-agents are looked for, and whether those
 /// known still work.
 const LIST_TICKS: u32 = 5;
+
+/// How many verified listings a Vibe child may be missing from before it is
+/// taken to have stopped. A torn listing or a briefly unreadable one must not
+/// invent a terminal stage.
+const MISSING_TICKS: u32 = 8;
 /// A sub-agent whose transcript changed this recently works, whatever is
 /// known of its agent: that can go on under another session id (`/clear`).
 const FRESH: Duration = Duration::from_secs(60);
 
 fn default_agent() -> AgentKind {
     AgentKind::Claude
+}
+
+/// Where a supported agent keeps the records a follow view reads. Unsupported
+/// agents and remote hosts stay on the ordinary-shell path.
+pub(crate) fn home(kind: AgentKind, homes: &detect::AgentHomes) -> Option<&Path> {
+    match kind {
+        AgentKind::Claude => Some(&homes.claude),
+        AgentKind::Antigravity => Some(&homes.antigravity),
+        AgentKind::Vibe => Some(&homes.vibe),
+        AgentKind::Codex | AgentKind::Grok => None,
+    }
 }
 
 /// What a terminal follows: the sub-agents an agent runs in a folder.
@@ -64,6 +85,20 @@ pub struct Follow {
     /// The session (or conversation) of the agent that runs them. Those of its
     /// other sessions in the same project are shown too.
     pub session: String,
+}
+
+/// What a terminal opening a worktree session can follow.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FollowChoice {
+    /// A supported agent with a session that can be followed now.
+    Follow(Follow),
+    /// There is nothing to follow: the agent is unsupported or absent, or the
+    /// session is remote. The terminal takes its ordinary-shell path.
+    OrdinaryShell,
+    /// A supported agent is running but its current session is not known yet.
+    /// Opening an ordinary shell would hide the work it is about to do, so the
+    /// caller should ask again rather than create a session it cannot follow.
+    Unresolved(AgentKind),
 }
 
 /// A sub-agent a terminal shows (see [`TerminalHandle::following`]).
@@ -131,6 +166,8 @@ struct View {
     project: Option<PathBuf>,
     /// Antigravity parent transcripts read so far for sub-agent `Role` names.
     roles: Roles,
+    /// Vibe children found in the parent's registry and live projection.
+    vibe_children: Children,
     known: HashSet<PathBuf>,
     agents: Vec<Agent>,
     ticks: u32,
@@ -140,10 +177,11 @@ struct View {
 enum TranscriptReader {
     Claude(Reader),
     Antigravity(AgyReader),
+    Vibe(Box<VibeReader>),
 }
 
 struct Agent {
-    /// Sub-agent conversation id (Antigravity) or empty (Claude Code).
+    /// Sub-agent conversation id (Antigravity and Vibe) or empty (Claude Code).
     id: String,
     transcript: PathBuf,
     /// Sub-agent's own workspace directory, for relative-path matching.
@@ -152,6 +190,8 @@ struct Agent {
     stage: Stage,
     /// It was in the folder, so it is shown.
     shown: bool,
+    /// Consecutive successful listings that did not verify this Vibe child.
+    missed: u32,
     offset: u64,
     reader: TranscriptReader,
 }
@@ -167,6 +207,7 @@ impl View {
             since: made.unwrap_or(SystemTime::UNIX_EPOCH),
             project: None,
             roles: Roles::default(),
+            vibe_children: Children::default(),
             known: HashSet::new(),
             agents: Vec::new(),
             ticks: 0,
@@ -178,13 +219,15 @@ impl View {
     fn look(&mut self) {
         if self.ticks.is_multiple_of(LIST_TICKS) {
             match self.agent {
-                AgentKind::Antigravity => self.list_antigravity(),
-                _ => {
+                AgentKind::Claude => {
                     self.list_claude();
                     for agent in &mut self.agents {
                         agent.stage = claude_stage(&agent.transcript, &self.home);
                     }
                 }
+                AgentKind::Antigravity => self.list_antigravity(),
+                AgentKind::Vibe => self.list_vibe(),
+                AgentKind::Codex | AgentKind::Grok => {}
             }
         }
         self.ticks = self.ticks.wrapping_add(1);
@@ -227,6 +270,7 @@ impl View {
                 name: claude_name(&path),
                 stage: Stage::Working,
                 shown: false,
+                missed: 0,
                 offset: 0,
                 reader: TranscriptReader::Claude(Reader::default()),
                 workspace: None,
@@ -275,8 +319,59 @@ impl View {
                 name,
                 stage: info.stage,
                 shown: info.in_folder_workspace,
+                missed: 0,
                 offset: 0,
                 reader: TranscriptReader::Antigravity(AgyReader::new(info.parent_id, compact)),
+                workspace: info.workspace,
+                transcript: info.transcript,
+            });
+        }
+    }
+
+    /// Looks for Vibe child sessions in the parent's registry and live tail.
+    fn list_vibe(&mut self) {
+        let Some(listed) = vibe::list_subagents(&mut self.vibe_children, &self.home, &self.session, self.since) else {
+            return;
+        };
+        let mut stages = HashMap::new();
+        for info in &listed {
+            stages.insert(info.id.as_str(), info);
+        }
+        for agent in &mut self.agents {
+            if let Some(info) = stages.get(agent.id.as_str()) {
+                agent.stage = info.stage;
+                agent.missed = 0;
+                if !info.name.is_empty() {
+                    agent.name = info.name.clone();
+                }
+                if agent.workspace != info.workspace {
+                    // VibeReader rescans a hidden projection when its relative
+                    // path base changes; an already shown reader is not replayed.
+                    agent.workspace = info.workspace.clone();
+                }
+            } else if agent.stage == Stage::Working {
+                // A torn or briefly unreadable listing is not proof that a
+                // working child stopped. Only a sustained absence from
+                // listings that otherwise read successfully is.
+                agent.missed = agent.missed.saturating_add(1);
+                if agent.missed >= MISSING_TICKS {
+                    agent.stage = Stage::Stopped;
+                }
+            }
+        }
+        drop(stages);
+        for info in listed {
+            if self.agents.iter().any(|a| a.id == info.id) {
+                continue;
+            }
+            self.agents.push(Agent {
+                reader: TranscriptReader::Vibe(Box::new(VibeReader::new(info.id.clone()))),
+                id: info.id,
+                name: info.name,
+                stage: info.stage,
+                shown: false,
+                missed: 0,
+                offset: 0,
                 workspace: info.workspace,
                 transcript: info.transcript,
             });
@@ -293,6 +388,12 @@ impl Agent {
     /// Gives `add` what the sub-agent did since the last time, once it was
     /// in the folder.
     fn read(&mut self, names: &Names, mut add: impl FnMut(transcript::Entry)) {
+        if let TranscriptReader::Vibe(reader) = &mut self.reader {
+            let (entries, there) = reader.read(&self.transcript, names, self.workspace.as_deref(), self.shown);
+            self.shown |= there;
+            entries.into_iter().for_each(&mut add);
+            return;
+        }
         if !self.shown {
             let mut there = false;
             let compact = antigravity::is_compact(&self.transcript);
@@ -316,6 +417,7 @@ impl Agent {
         let read = read_added(&self.transcript, &mut self.offset, |line| match &mut self.reader {
             TranscriptReader::Claude(r) => r.read(line, names, &mut new),
             TranscriptReader::Antigravity(r) => r.read(line, names, &mut new),
+            TranscriptReader::Vibe(_) => unreachable!("Vibe reads its projection above"),
         });
         match read {
             Ok(true) => {}
@@ -515,16 +617,17 @@ mod tests {
     }
 
     #[test]
-    fn follow_defaults_agent_to_claude_and_round_trips_antigravity() {
+    fn follow_defaults_agent_to_claude_and_round_trips_supported_agents() {
         let legacy: Follow = serde_json::from_str(r#"{"folder":"/work/app-fix","session":"abc"}"#).expect("old format");
         assert_eq!(
             legacy,
             Follow { agent: AgentKind::Claude, folder: PathBuf::from("/work/app-fix"), session: "abc".into() }
         );
-        let agy =
-            Follow { agent: AgentKind::Antigravity, folder: PathBuf::from("/work/app-fix"), session: "xyz".into() };
-        let round: Follow = serde_json::from_str(&serde_json::to_string(&agy).unwrap()).unwrap();
-        assert_eq!(round, agy);
+        for agent in [AgentKind::Antigravity, AgentKind::Vibe] {
+            let follow = Follow { agent, folder: PathBuf::from("/work/app-fix"), session: "xyz".into() };
+            let round: Follow = serde_json::from_str(&serde_json::to_string(&follow).unwrap()).unwrap();
+            assert_eq!(round, follow);
+        }
     }
 
     /// An Antigravity home with `conversation_summaries.db`, a main session,

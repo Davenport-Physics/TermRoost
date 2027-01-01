@@ -114,6 +114,15 @@ pub enum Command {
         after: Option<TabId>,
         follow: Option<Box<Follow>>,
     },
+    /// Converts a session whose terminals have never started to read-only
+    /// sub-agent views, or resumes the same view saved by an earlier run.
+    /// Refused when any terminal, program, agent, or different follow view
+    /// would be displaced or mixed with it, or when unconverted saved
+    /// scrollback would be.
+    FollowTab {
+        tab: TabId,
+        follow: Box<Follow>,
+    },
     RenameTab {
         tab: TabId,
         title: String,

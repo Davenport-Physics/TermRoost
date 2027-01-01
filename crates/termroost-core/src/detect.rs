@@ -1528,11 +1528,12 @@ fn read_vibe_registry(vibe_home: &Path) -> HashMap<u32, (String, SystemTime)> {
 }
 
 /// Whether a Vibe lock can belong to a process that started at `started`
-/// (seconds since the epoch): a holder starts before it takes the lock, so a
-/// process that started after `acquired` has the id of a holder that is gone.
+/// (seconds since the epoch): a holder starts before it takes the lock. One
+/// second of slack covers whole-second process timestamps; two seconds or more
+/// after `acquired` is a reused pid, not the holder that took the lock.
 fn vibe_lock_matches(started: u64, acquired: SystemTime) -> bool {
     let acquired = acquired.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(u64::MAX);
-    started <= acquired.saturating_add(2)
+    started <= acquired.saturating_add(1)
 }
 
 /// The session a Vibe launcher runs: the newest main-session lock held by a
@@ -2267,6 +2268,14 @@ mod tests {
         assert_eq!(sid, id);
         assert!(vibe_lock_matches(1_798_744_000, *acquired), "a holder starts before its lock");
         assert!(!vibe_lock_matches(u64::MAX, *acquired), "a reused id is not the holder");
+    }
+
+    #[test]
+    fn a_vibe_lock_rejects_a_holder_from_two_seconds_after_its_acquisition() {
+        let acquired = UNIX_EPOCH + Duration::new(100, 900_000_000);
+        assert!(vibe_lock_matches(100, acquired), "the same whole second can hold the lock");
+        assert!(vibe_lock_matches(101, acquired), "whole-second process times need one second of slack");
+        assert!(!vibe_lock_matches(102, acquired), "a later process has a reused pid");
     }
 
     #[test]

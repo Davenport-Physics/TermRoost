@@ -245,15 +245,18 @@ pub(crate) fn list() -> Value {
             "name": OPEN_WORKTREE_SESSION,
             "title": "Open worktree session",
             "description": "Opens a Terminal Rooster session in a linked git worktree, for the user to follow the \
-                work done there. Its terminal shows what Claude Code and Antigravity sub-agents do in the worktree, \
-                as they do it: what they say, the commands they run and the files they change. The sessions list \
-                shows its branch, its uncommitted changes and its commits that no main branch has, and its files \
-                and Git tab are a click away. Call it when you start a sub-agent that works in a worktree of its \
+                work done there. Its terminal shows what Claude Code, Antigravity and Mistral Vibe sub-agents do in \
+                the worktree as they do it: what they say, the commands they run and the files \
+                they change. The sessions list shows its branch, its uncommitted changes and its commits that no main branch has, \
+                and its files and Git tab are a click away. Call it when you start a sub-agent that works in a worktree of its \
                 own, or when you are such a sub-agent, once the worktree is there; once per worktree. The session \
                 goes right after the one you run in, without taking the user away from what they look at, and a \
                 pop-up tells them. When the work there is merged or dropped, remove the worktree with \
-                remove_worktree, which closes its sessions too. If a session of the project works in that \
-                folder already, nothing is opened and the answer names that one.",
+                remove_worktree, which closes its sessions too. If a compatible read-only view is in that folder \
+                already, nothing new is opened and the answer names that one; a saved one starts again. A waiting \
+                ordinary session can become the read-only view; a started terminal or saved scrollback is left unchanged. If \
+                Mistral Vibe has not named its session yet, the answer asks you to try again rather than \
+                opening a shell that would miss its sub-agents.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1033,6 +1036,14 @@ mod tests {
         let tool = Tool::OpenWorktreeSession { path: dir, title: Some("secret".into()), project: None };
         assert!(!format!("{:?}", tool.logged()).contains("secret"));
         assert_eq!(serde_json::from_str::<Tool>(&serde_json::to_string(&tool).unwrap()).unwrap(), tool);
+        let listed = list();
+        let described = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|tool| tool["name"] == OPEN_WORKTREE_SESSION)
+            .expect("the tool is listed");
+        assert!(described["description"].as_str().unwrap().contains("Mistral Vibe"));
     }
 
     #[cfg(windows)]

@@ -719,6 +719,163 @@ fn a_session_shows_what_antigravity_sub_agents_do() {
     assert_eq!(core.state().pane(pane).unwrap().follow, None);
 }
 
+/// Writes what Mistral Vibe keeps of a child session: its parent's child
+/// registry, live listing, and one manifest-referenced history chunk.
+fn write_vibe_sub_agent(
+    dir: &Path,
+    project_dir: &Path,
+    session: &str,
+    sub_id: &str,
+    name: &str,
+    command: &str,
+    finished: bool,
+) {
+    let unified = test_homes(dir).vibe.join("logs").join("session").join("unified");
+    let parent = unified.join(session);
+    let child = unified.join(sub_id);
+    let generation = parent.join("generations/0000000000000001");
+    std::fs::create_dir_all(&generation).unwrap();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64;
+    let state = if finished {
+        serde_json::json!({"type": "idle", "last_outcome": {"type": "completed"}})
+    } else {
+        serde_json::json!({"type": "running", "active": {"generation": 1}})
+    };
+    let mut children = serde_json::Map::new();
+    children
+        .insert(name.to_owned(), serde_json::json!({"agent_name": name, "child_session_id": sub_id, "state": state}));
+    let runtime = serde_json::json!({
+        "session_metadata": {"cwd": project_dir},
+        "subagents": {"children": children},
+    });
+    std::fs::write(generation.join("runtime-state.json"), runtime.to_string()).unwrap();
+    let parent_listing = serde_json::json!({"entry": {
+        "session_id": session,
+        "session": {"id": session, "rootSessionId": session, "createdAt": now, "updatedAt": now,
+            "parentSessionId": null, "status": {"type": "idle"}},
+        "metadata": {"cwd": project_dir, "root_session_id": session, "parent_session_id": null},
+        "identity": {"kind": "root", "session_id": session, "root_session_id": session,
+            "parent_session_id": null, "depth": 0}
+    }});
+    std::fs::write(parent.join("listing-summary.json"), parent_listing.to_string()).unwrap();
+
+    std::fs::create_dir_all(&child).unwrap();
+    let listing = serde_json::json!({"entry": {
+        "session_id": sub_id,
+        "session": {"id": sub_id, "rootSessionId": session, "createdAt": now, "updatedAt": now,
+            "parentSessionId": session, "status": {"type": if finished { "idle" } else { "running" }}},
+        "metadata": {"cwd": project_dir, "root_session_id": session, "parent_session_id": session},
+        "identity": {"kind": "subagent", "session_id": sub_id, "root_session_id": session,
+            "parent_session_id": session, "depth": 1}
+    }});
+    std::fs::write(child.join("listing-summary.json"), listing.to_string()).unwrap();
+
+    let generation = child.join("generations/0000000000000001");
+    std::fs::create_dir_all(&generation).unwrap();
+    std::fs::create_dir_all(child.join("chunks")).unwrap();
+    std::fs::create_dir_all(child.join("journal")).unwrap();
+    let hash = "a".repeat(64);
+    let chunk = child.join("chunks").join(format!("{hash}.json"));
+    if !chunk.exists() {
+        let entries = serde_json::json!([
+            {"type": "message", "id": "user-1", "sessionId": sub_id, "role": "user",
+                "content": [{"type": "text", "text": name}], "createdAt": now - 4000,
+                "updatedAt": now - 4000, "generationStatus": "completed"},
+            {"type": "effect", "id": "effect-1", "sessionId": sub_id, "toolCallId": "call-1",
+                "detail": {"kind": "tool", "toolName": "file_system.bash", "input": {"command": command}},
+                "createdAt": now - 3000, "updatedAt": now - 2000, "generationStatus": "completed",
+                "state": {"status": "completed", "display": {"success": true}, "output": {
+                    "type": "success", "structured_content": {"stdout": "all green\n", "stderr": "",
+                        "returncode": 0, "timed_out": false}
+                }}}
+        ]);
+        std::fs::write(chunk, entries.to_string()).unwrap();
+    }
+    if !child.join("CURRENT").exists() {
+        let manifest = serde_json::json!({
+            "snapshot_sequence": 0,
+            "projection_state": {"chunks": [hash]},
+            "recovery_journal_segment": {"path": "journal/0000000000000001.jsonl"}
+        });
+        std::fs::write(generation.join("manifest.json"), manifest.to_string()).unwrap();
+        let current = serde_json::json!({"generation": "0000000000000001", "manifest_sha256": "one",
+            "snapshot_sequence": 0});
+        std::fs::write(child.join("CURRENT"), current.to_string()).unwrap();
+        std::fs::write(child.join("journal/0000000000000001.jsonl"), "").unwrap();
+    }
+}
+
+#[test]
+fn a_session_shows_what_vibe_sub_agents_do() {
+    const SESSION: &str = "01a2cf67-d3db-7591-8974-06682c84a56c";
+    const SUB: &str = "child-3be34162b677ce9e02375a1a";
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("app");
+    let worktree = dir.path().join("app-fix");
+    std::fs::create_dir(&project_dir).unwrap();
+    std::fs::create_dir(&worktree).unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::SetDefaultShell(Some(printer("a-shell", None)))).unwrap();
+    let project = create_project(&mut core, "app", &project_dir);
+    let own = only_pane(&core);
+    core.apply_event(&Event::AgentObserved {
+        pane: own,
+        agent: Some(ObservedAgent { kind: AgentKind::Vibe, session_id: Some(SESSION.into()), pid: 0 }),
+    });
+    let follow = core.sub_agents_of(own, &worktree).expect("Vibe");
+    assert_eq!(follow.agent, AgentKind::Vibe);
+    assert_eq!(follow.folder, worktree);
+    assert_eq!(follow.session, SESSION);
+
+    let added = Command::AddTab {
+        project,
+        title: Some("fix".into()),
+        working_dir: Some(worktree.clone()),
+        after: None,
+        follow: Some(Box::new(follow)),
+    };
+    let Outcome::Tab(tab) = core.dispatch(added).unwrap() else { panic!() };
+    let pane = core.state().tab(tab).unwrap().layout.first_pane();
+    assert_eq!(only_pane(&core), own, "not gone to");
+    let handle = core.terminal(pane).expect("shows them though nobody looks");
+    assert_eq!((handle.following(), handle.is_running()), (Some(vec![]), false));
+
+    let command = format!("cd {} && make it", worktree.display());
+    write_vibe_sub_agent(dir.path(), &project_dir, SESSION, SUB, "Fix the login", &command, false);
+    wait_for_text(&mut core, pane, "all green");
+    let shown = screen_text(&core, pane);
+    assert!(shown.contains("Fix the login") && shown.contains("make it"), "{shown}");
+    assert!(!shown.contains("cd "), "the change of directory is stripped: {shown}");
+    assert_eq!(handle.title().as_deref(), Some("Fix the login"));
+    assert!(handle.activity().agent_working);
+    assert_eq!(
+        handle.activity().programs,
+        [Program { name: "Fix the login".into(), agent: Some(AgentKind::Vibe), started_by: Some(AgentKind::Vibe) }]
+    );
+
+    write_vibe_sub_agent(dir.path(), &project_dir, SESSION, SUB, "Fix the login", &command, true);
+    wait_for(&mut core, Duration::from_secs(10), |_, _| handle.activity().is_idle());
+
+    // The Vibe home and current history chunks rebuild the view after restart.
+    drop(handle);
+    drop(core);
+    let mut core = open(dir.path());
+    assert!(core.terminal(pane).is_none());
+    core.dispatch(Command::SelectTab(tab)).unwrap();
+    wait_for_text(&mut core, pane, "all green");
+
+    let Outcome::Pane(shell) = core.dispatch(Command::SplitPane { pane, axis: Axis::Horizontal }).unwrap() else {
+        panic!()
+    };
+    wait_for_text(&mut core, shell, "a-shell");
+    let handle = core.terminal(pane).unwrap();
+    assert!(handle.following().is_some_and(|shown| shown.len() == 1));
+    core.dispatch(Command::RestartPane(pane)).unwrap();
+    wait_for_text(&mut core, pane, "a-shell");
+    assert!(handle.following().is_none() && handle.is_running());
+    assert_eq!(core.state().pane(pane).unwrap().follow, None);
+}
+
 #[test]
 fn groups_keep_their_projects_together() {
     let dir = tempfile::tempdir().unwrap();
@@ -1181,6 +1338,172 @@ fn fake_vibe(dir: &Path, homes: &AgentHomes) -> std::path::PathBuf {
     path
 }
 
+/// A stand-in `vibe` that has started but has not named a session yet: no
+/// lease is written, so a detector sees a live Vibe with no session id.
+#[cfg(unix)]
+fn fake_vibe_without_a_session(dir: &Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let path = bin.join("vibe");
+    std::fs::write(&path, "#!/bin/sh\necho FAKE-VIBE unresolved\nwhile :; do sleep 1; done\n").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn vibe_follow_waits_for_a_live_session_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let homes = test_homes(dir.path());
+    let fake = fake_vibe_without_a_session(dir.path());
+    let mut core = Core::open(Config {
+        data_dir: Some(dir.path().join("data")),
+        autosave_interval: Duration::from_secs(3600),
+        agent_homes: homes.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    core.dispatch(Command::SetDefaultShell(Some("sh".into()))).unwrap();
+    core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap();
+    let pane = only_pane(&core);
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    core.terminal(pane).unwrap().text(&format!("{}\r", fake.display()));
+    wait_for_text(&mut core, pane, "FAKE-VIBE unresolved");
+    // A record from before /clear must not stand in for the live session that
+    // has not named itself yet.
+    core.apply_event(&Event::AgentObserved {
+        pane,
+        agent: Some(ObservedAgent { kind: AgentKind::Vibe, session_id: Some(A.into()), pid: 0 }),
+    });
+    let shell = core.terminal(pane).unwrap().shell_pid().unwrap();
+    let mut detector = detect::Detector::new(homes);
+    let live = detector
+        .scan(&[(pane, shell)])
+        .into_iter()
+        .find_map(|(p, agent)| (p == pane).then_some(agent))
+        .flatten()
+        .expect("the fake Vibe is visible");
+    assert_eq!((live.kind, live.session_id), (AgentKind::Vibe, None), "the fixture must exercise an unnamed live Vibe");
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    assert_eq!(core.follow_choice(pane, &worktree), FollowChoice::Unresolved(AgentKind::Vibe));
+    assert_eq!(core.sub_agents_of(pane, &worktree), None, "the compatibility helper has no target yet");
+}
+
+#[test]
+fn a_vibe_without_a_session_does_not_keep_the_old_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut core = open(dir.path());
+    core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap();
+    let pane = only_pane(&core);
+    const VIBE: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const CODEX: &str = "cccccccc-0000-4000-8000-000000000003";
+    let observe = |core: &mut Core, kind, session_id| {
+        core.apply_event(&Event::AgentObserved { pane, agent: Some(ObservedAgent { kind, session_id, pid: 0 }) });
+    };
+    observe(&mut core, AgentKind::Vibe, Some(VIBE.into()));
+    observe(&mut core, AgentKind::Vibe, None);
+    assert_eq!(core.state().pane(pane).unwrap().agent.as_ref().and_then(|a| a.session_id.as_deref()), None);
+    // Codex still keeps the thread it was resumed into until it reports one.
+    observe(&mut core, AgentKind::Codex, Some(CODEX.into()));
+    observe(&mut core, AgentKind::Codex, None);
+    assert_eq!(core.state().pane(pane).unwrap().agent.as_ref().and_then(|a| a.session_id.as_deref()), Some(CODEX));
+}
+
+#[cfg(unix)]
+#[test]
+fn vibe_follow_uses_the_live_session_after_clear() {
+    let dir = tempfile::tempdir().unwrap();
+    let homes = test_homes(dir.path());
+    let fake = fake_vibe(dir.path(), &homes);
+    let mut core = Core::open(Config {
+        data_dir: Some(dir.path().join("data")),
+        autosave_interval: Duration::from_secs(3600),
+        agent_homes: homes.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    core.dispatch(Command::SetDefaultShell(Some("sh".into()))).unwrap();
+    core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap();
+    let pane = only_pane(&core);
+    const A: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const B: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+    core.terminal(pane).unwrap().text(&format!("{} {A}\r", fake.display()));
+    wait_for_text(&mut core, pane, &format!("FAKE-VIBE running {A}"));
+    let active = homes.vibe.join("logs/session/active");
+    let lock = std::fs::read_to_string(active.join(format!("{A}.lock.json"))).unwrap();
+    std::fs::remove_file(active.join(format!("{A}.lock.json"))).unwrap();
+    std::fs::write(active.join(format!("{B}.lock.json")), lock.replace(A, B)).unwrap();
+    // The periodic scan is disabled; this is the stale record left by /clear.
+    core.apply_event(&Event::AgentObserved {
+        pane,
+        agent: Some(ObservedAgent { kind: AgentKind::Vibe, session_id: Some(A.into()), pid: 0 }),
+    });
+    let shell = core.terminal(pane).unwrap().shell_pid().unwrap();
+    let mut detector = detect::Detector::new(homes);
+    let live = detector
+        .scan(&[(pane, shell)])
+        .into_iter()
+        .find_map(|(p, agent)| (p == pane).then_some(agent))
+        .flatten()
+        .expect("the fake Vibe is visible");
+    assert_eq!(live.session_id.as_deref(), Some(B), "the fixture must exercise a live /clear");
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    let follow = core.sub_agents_of(pane, &worktree).expect("live Vibe supports following");
+    assert_eq!(follow.session, B, "the stale recorded session won over the live one");
+}
+
+#[cfg(unix)]
+#[test]
+fn vibe_follow_does_not_override_a_live_codex() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let homes = test_homes(dir.path());
+    std::fs::create_dir_all(&homes.codex).unwrap();
+    std::fs::write(homes.codex.join("config.toml"), "").unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("codex");
+    std::fs::write(&fake, "#!/bin/sh\necho FAKE-CODEX\nwhile :; do sleep 1; done\n").unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut core = Core::open(Config {
+        data_dir: Some(dir.path().join("data")),
+        autosave_interval: Duration::from_secs(3600),
+        agent_homes: homes.clone(),
+        ..Default::default()
+    })
+    .unwrap();
+    core.dispatch(Command::SetDefaultShell(Some("sh".into()))).unwrap();
+    core.dispatch(Command::CreateProject { name: "p".into(), working_dir: dir.path().into(), shell: None, host: None })
+        .unwrap();
+    let pane = only_pane(&core);
+    core.terminal(pane).unwrap().text(&format!("{}\r", fake.display()));
+    wait_for_text(&mut core, pane, "FAKE-CODEX");
+    const STALE: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    core.apply_event(&Event::AgentObserved {
+        pane,
+        agent: Some(ObservedAgent { kind: AgentKind::Vibe, session_id: Some(STALE.into()), pid: 0 }),
+    });
+    let shell = core.terminal(pane).unwrap().shell_pid().unwrap();
+    let mut detector = detect::Detector::new(homes);
+    let live = detector
+        .scan(&[(pane, shell)])
+        .into_iter()
+        .find_map(|(p, agent)| (p == pane).then_some(agent))
+        .flatten()
+        .expect("the fake Codex is visible");
+    assert_eq!(live.kind, AgentKind::Codex, "the fixture must exercise a live unsupported agent");
+    let worktree = dir.path().join("worktree");
+    std::fs::create_dir(&worktree).unwrap();
+    assert_eq!(core.sub_agents_of(pane, &worktree), None, "a stale Vibe record hid the live Codex");
+}
+
 #[cfg(unix)]
 #[test]
 fn vibe_started_by_hand_is_detected_and_resumed_exactly() {
@@ -1415,6 +1738,47 @@ fn windows_shell_paths_and_arguments_keep_their_spaces() {
 /// Moving a session (as after making a git worktree) restarts its idle shells
 /// in the new directory and leaves a terminal that runs a program alone.
 #[test]
+fn a_saved_follow_view_resumes_when_it_is_asked_for_again() {
+    const SESSION: &str = "01a2cf67-d3db-7591-8974-06682c84a56c";
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("app");
+    let worktree = dir.path().join("app-feature");
+    for path in [&project_dir, &worktree] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let mut core = open(dir.path());
+    let project = create_project(&mut core, "app", &project_dir);
+    let follow = Follow { agent: AgentKind::Vibe, folder: worktree.clone(), session: SESSION.into() };
+    let added = Command::AddTab {
+        project,
+        title: Some("feature".into()),
+        working_dir: Some(worktree),
+        after: None,
+        follow: Some(Box::new(follow.clone())),
+    };
+    let Outcome::Tab(tab) = core.dispatch(added).unwrap() else { panic!() };
+    let pane = core.state().tab(tab).unwrap().layout.first_pane();
+    assert!(core.terminal(pane).unwrap().following().is_some());
+
+    // A restart keeps the tab and its follow record, but not its reader.
+    drop(core);
+    let mut core = open(dir.path());
+    assert!(core.terminal(pane).is_none());
+    assert_eq!(core.state().pane(pane).unwrap().follow.as_deref(), Some(&follow));
+
+    // A different session must not displace the saved one.
+    let other = Follow { session: "another-session".into(), ..follow.clone() };
+    let refused = core.dispatch(Command::FollowTab { tab, follow: Box::new(other) }).unwrap_err();
+    assert!(refused.to_string().contains("another agent or session"), "{refused}");
+    assert!(core.terminal(pane).is_none());
+
+    // The same one starts again without selecting the session.
+    core.dispatch(Command::FollowTab { tab, follow: Box::new(follow) }).unwrap();
+    let handle = core.terminal(pane).expect("the saved follow view resumes");
+    assert!(handle.following().is_some());
+}
+
+#[test]
 fn relocating_a_session_moves_idle_shells_only() {
     let dir = tempfile::tempdir().unwrap();
     let project_dir = dir.path().join("app");
@@ -1467,6 +1831,56 @@ fn relocating_a_session_moves_idle_shells_only() {
     // Back in the project's directory, the session follows the project again.
     core.dispatch(Command::RelocateTab { tab, working_dir: project_dir }).unwrap();
     assert_eq!(core.state().tab(tab).unwrap().working_dir, None);
+}
+
+#[test]
+fn a_follow_view_refuses_directory_changes() {
+    const SESSION: &str = "01a2cf67-d3db-7591-8974-06682c84a56c";
+    let dir = tempfile::tempdir().unwrap();
+    let project_dir = dir.path().join("app");
+    let worktree = dir.path().join("app-feature");
+    let elsewhere = dir.path().join("elsewhere");
+    for path in [&project_dir, &worktree, &elsewhere] {
+        std::fs::create_dir_all(path).unwrap();
+    }
+    let mut core = open(dir.path());
+    let project = create_project(&mut core, "app", &project_dir);
+    let follow = Follow { agent: AgentKind::Vibe, folder: worktree.clone(), session: SESSION.into() };
+    let added = Command::AddTab {
+        project,
+        title: Some("feature".into()),
+        working_dir: Some(worktree.clone()),
+        after: None,
+        follow: Some(Box::new(follow.clone())),
+    };
+    let Outcome::Tab(tab) = core.dispatch(added).unwrap() else { panic!() };
+    let pane = core.state().tab(tab).unwrap().layout.first_pane();
+    let handle = core.terminal(pane).expect("the follow view starts");
+    assert_eq!(handle.following(), Some(vec![]));
+    for command in [
+        Command::SetTabDir { tab, working_dir: Some(elsewhere.clone()) },
+        Command::RelocateTab { tab, working_dir: elsewhere.clone() },
+    ] {
+        let refused = core.dispatch(command).unwrap_err();
+        assert!(refused.to_string().contains("showing sub-agents"), "{refused}");
+        assert_eq!(core.state().tab(tab).unwrap().working_dir.as_deref(), Some(worktree.as_path()));
+        assert_eq!(core.state().pane(pane).unwrap().follow.as_deref(), Some(&follow));
+        assert_eq!(handle.following(), Some(vec![]), "the reader still shows its folder");
+    }
+
+    // A tab that inherits the project's folder cannot be moved out from under
+    // its reader by changing the project directory either.
+    let added = Command::AddTab {
+        project,
+        title: Some("implicit".into()),
+        working_dir: None,
+        after: None,
+        follow: Some(Box::new(follow)),
+    };
+    let Outcome::Tab(_) = core.dispatch(added).unwrap() else { panic!() };
+    let refused = core.dispatch(Command::SetProjectDir { project, working_dir: elsewhere }).unwrap_err();
+    assert!(refused.to_string().contains("shows sub-agents"), "{refused}");
+    assert_eq!(core.state().project(project).unwrap().working_dir, project_dir);
 }
 
 /// A restored terminal starts in the directory its shell last reported.

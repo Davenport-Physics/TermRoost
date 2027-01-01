@@ -212,7 +212,7 @@ pub(super) fn was_there(line: &str, names: &Names) -> bool {
 
 /// Whether a tool call's input names the folder, apart from text it writes
 /// or passes on.
-fn names_folder(input: &Value, names: &Names, cwd: Option<&Path>) -> bool {
+pub(super) fn names_folder(input: &Value, names: &Names, cwd: Option<&Path>) -> bool {
     match input {
         Value::String(text) => names.are_in(text, cwd),
         Value::Array(items) => items.iter().any(|v| names_folder(v, names, cwd)),
@@ -225,7 +225,7 @@ fn names_folder(input: &Value, names: &Names, cwd: Option<&Path>) -> bool {
 }
 
 /// What a call of `tool` is about, on one line, and what to show below it.
-fn about(tool: &str, input: &Value, names: &Names) -> (String, Vec<Line>) {
+pub(super) fn about(tool: &str, input: &Value, names: &Names) -> (String, Vec<Line>) {
     let text = |key: &str| input[key].as_str().map(clean).unwrap_or_default();
     let path = |key: &str| one_line(names.within(&text(key)));
     match tool {

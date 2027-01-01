@@ -30,6 +30,8 @@ unicode-width = "0.2"
 base64 = "0.22"
 # Searching a folder's files (run where the folder is).
 regex = "1"
+# Shell words used to distinguish command path operands from printed text.
+shlex = "1.3"
 # A command that reloads (Flutter's hot reload) hears when its files change;
 # the version the GUI's Files tab uses.
 notify = "9.0"
